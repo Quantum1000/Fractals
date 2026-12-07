@@ -55,8 +55,6 @@ pub enum Item {
     Partition(PartitionDecl),
     Function(FunctionDecl),
     Pattern(PatternDecl),
-    /// A parse error that was recovered from; the parser kept going.
-    Error(ParseError),
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +277,16 @@ pub enum Expr {
     },
     /// Explicit permutation literal, e.g. `perm [0, 1, 2, 3]`
     PermLiteral(Vec<Spanned<u32>>),
+    /// List literal, e.g. `[1, 2, 3]` or `[]`.
+    ListLiteral(Vec<Spanned<Expr>>),
+    /// List indexing: `x[i]`.
+    Index(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    /// `len(x)` — list length.
+    Len(Box<Spanned<Expr>>),
+    /// `concat(a, b)` — list concatenation.
+    Concat(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    /// `append(x, e)` — append element to a list.
+    Append(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
 
     // Variable access
     Var(VarRef),
@@ -348,9 +356,6 @@ pub enum Expr {
         func: FuncRef,
         args: Vec<Spanned<Expr>>,
     },
-
-    /// An expression that failed to parse (error recovery node).
-    Error(ParseError),
 }
 
 // ---------------------------------------------------------------------------

@@ -247,7 +247,8 @@ fn compute_one_partition(
     sorted_faces.sort_by(|a, b| {
         let ca = geom::centroid(&a.iter().map(|&i| verts[i]).collect::<Vec<_>>());
         let cb = geom::centroid(&b.iter().map(|&i| verts[i]).collect::<Vec<_>>());
-        ca[0].partial_cmp(&cb[0]).unwrap().then(ca[1].partial_cmp(&cb[1]).unwrap())
+        ca[0].partial_cmp(&cb[0]).unwrap_or(std::cmp::Ordering::Equal)
+            .then(ca[1].partial_cmp(&cb[1]).unwrap_or(std::cmp::Ordering::Equal))
     });
 
     // Validate child_names indices.
@@ -380,7 +381,7 @@ fn build_boundary_edges(
     // Build edges for each boundary segment with its subdivision points.
     for i in 0..n {
         let mut pts = subdivisions[i].clone();
-        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut prev_idx = i; // index into verts = the i-th canonical vertex
         for (_, vidx) in pts {
@@ -429,7 +430,7 @@ fn subdivide_intersections(
     // Reconstruct edge lists with subdivision points inserted.
     for (i, (from, to)) in edges.iter().enumerate() {
         let mut pts = subdivs[i].clone();
-        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         pts.dedup_by(|a, b| (a.0 - b.0).abs() < EPS);
 
         let mut prev = *from;
@@ -491,7 +492,7 @@ fn enumerate_faces(verts: &[Point2], edges: &[(usize, usize)]) -> Vec<Vec<usize>
             let vb = verts[he_to(b)];
             let aa = geom::angle(geom::sub(va, vv));
             let ab = geom::angle(geom::sub(vb, vv));
-            aa.partial_cmp(&ab).unwrap()
+            aa.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
         });
     }
 

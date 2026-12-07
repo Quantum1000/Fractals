@@ -43,6 +43,8 @@ pub enum Value {
     Bool(bool),
     Perm(Vec<u32>),
     GroupElem { group: String, element: String },
+    /// Ordered list — elements are `Option<Value>` so `none` may appear inline.
+    List(Vec<Option<Value>>),
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────

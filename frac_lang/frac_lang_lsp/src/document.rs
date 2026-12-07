@@ -1,6 +1,4 @@
-use frac_lang::ast::{File, ParseError};
-use frac_lang::normalizer::{normalize, NormalizedFile, NormalizeError};
-use frac_lang::parser::parse;
+use frac_lang::api::{normalize, parse, File, NormalizeError, NormalizedFile, ParseError};
 
 use crate::line_index::LineIndex;
 

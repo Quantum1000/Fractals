@@ -3,7 +3,7 @@
 /// Entry point: `normalize(file) -> Result<NormalizedFile, Vec<NormalizeError>>`
 
 use std::collections::HashMap;
-use crate::ast::{File, Item, ParseError, Span, SymmetryGroup};
+use crate::ast::{File, Item, Span, SymmetryGroup};
 
 pub mod geom;
 mod symmetry;
@@ -74,7 +74,6 @@ pub struct NormalizedFile {
 
 #[derive(Debug, Clone)]
 pub enum NormalizeError {
-    ParseErrors(Vec<ParseError>),
     DuplicateTile { name: String, span: Span },
     DuplicatePartition { tile: String, name: String, span: Span },
     TileWithoutPartition { name: String, span: Span },
@@ -103,10 +102,16 @@ pub enum NormalizeError {
     DuplicateParameter { func: String, name: String, span: Span },
     TypeMismatch { expected: String, found: String, span: Span },
     NullableColor { component: &'static str, span: Span },
-    RecursiveFunction { cycle: Vec<String> },
+    RecursiveFunction { cycle: Vec<String>, span: Span },
     UnknownFunction { name: String, span: Span },
     UnknownVariable { name: String, span: Span },
     InvalidSlotOrder { span: Span, reason: String },
+    /// A `group.element` literal whose group or member name is not valid
+    /// per §9.1 (e.g. `d3.r60`).
+    InvalidGroupElement { literal: String, reason: String, span: Span },
+    /// An `alignment` element that the child's tile does not have as a
+    /// symmetry; the evaluator would silently ignore it.
+    AlignmentNotASymmetry { literal: String, tile: String, available: Vec<String>, span: Span },
     WrongArgCount { func: String, expected: usize, found: usize, span: Span },
     InvalidPartitionVertex {
         partition: (String, String),
@@ -114,15 +119,18 @@ pub enum NormalizeError {
         reason: String,
         span: Span,
     },
+    /// `[]` literal whose element type can't be determined.
+    AmbiguousEmptyList { span: Span },
+    /// `[a, b, ...]` literal whose elements have differing types.
+    ListElementTypeMismatch { expected: String, found: String, span: Span },
+    /// A construct the parser accepts (per spec) but the normalizer does not
+    /// yet implement. See `spec_deviations.md`.
+    Unsupported { feature: &'static str, span: Span },
 }
 
 impl std::fmt::Display for NormalizeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ParseErrors(errs) => {
-                for e in errs { write!(f, "parse error: {}", e.message)?; }
-                Ok(())
-            }
             Self::DuplicateTile { name, .. } => write!(f, "duplicate tile '{name}'"),
             Self::DuplicatePartition { tile, name, .. } => write!(f, "duplicate partition '{tile}.{name}'"),
             Self::TileWithoutPartition { name, .. } => write!(f, "tile '{name}' has no partition (§3.1)"),
@@ -160,15 +168,26 @@ impl std::fmt::Display for NormalizeError {
                 write!(f, "type mismatch: expected {expected}, found {found}"),
             Self::NullableColor { component, .. } =>
                 write!(f, "color component '{component}' may be `none`"),
-            Self::RecursiveFunction { cycle } =>
+            Self::RecursiveFunction { cycle, .. } =>
                 write!(f, "recursive functions: {:?}", cycle),
             Self::UnknownFunction { name, .. } => write!(f, "unknown function '{name}'"),
             Self::UnknownVariable { name, .. } => write!(f, "unknown variable '{name}'"),
             Self::InvalidSlotOrder { reason, .. } => write!(f, "invalid slot_order: {reason}"),
             Self::WrongArgCount { func, expected, found, .. } =>
                 write!(f, "function '{func}': expected {expected} args, found {found}"),
+            Self::InvalidGroupElement { literal, reason, .. } =>
+                write!(f, "invalid group element '{literal}': {reason}"),
+            Self::AlignmentNotASymmetry { literal, tile, available, .. } =>
+                write!(f, "'{literal}' is not a symmetry of tile '{tile}' (available: {}); \
+                           this alignment would be ignored", available.join(", ")),
             Self::InvalidPartitionVertex { partition, name, reason, .. } =>
                 write!(f, "partition '{}.{}' vertex '{name}': {reason}", partition.0, partition.1),
+            Self::AmbiguousEmptyList { .. } =>
+                write!(f, "empty list `[]` has no inferrable element type"),
+            Self::ListElementTypeMismatch { expected, found, .. } =>
+                write!(f, "list element type mismatch: expected {expected}, found {found}"),
+            Self::Unsupported { feature, .. } =>
+                write!(f, "unsupported feature: {feature} (see spec_deviations.md)"),
         }
     }
 }
@@ -183,12 +202,7 @@ impl std::fmt::Display for NormalizeError {
 pub fn normalize(file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
     let mut errors: Vec<NormalizeError> = Vec::new();
 
-    // Collect parse errors embedded in the AST.
-    for item in &file.items {
-        if let Item::Error(e) = &item.node {
-            errors.push(NormalizeError::ParseErrors(vec![e.clone()]));
-        }
-    }
+    check_unsupported(&file, &mut errors);
 
     // Check for duplicate tile / partition names.
     check_duplicates(&file, &mut errors);
@@ -226,11 +240,12 @@ pub fn normalize(file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
     // Step 6: function acyclicity.
     let function_order = acyclicity::check_acyclicity(&file, &mut errors);
 
-    // Step 5: type-check expressions.
-    typecheck::check(&file, &partitions, &mut errors);
-
-    // Step 7: group ↔ perm mappings.
+    // Step 7: group ↔ perm mappings. Computed before type-checking so
+    // alignment literals can be checked against each child tile's table.
     let tile_gp = group_perm::compute(&file, &tile_symmetries, &mut errors);
+
+    // Step 5: type-check expressions.
+    typecheck::check(&file, &partitions, &tile_gp, &mut errors);
 
     // Step 8: canonicalize (sort items, round coords, reformat).
     let canonical_file = canonicalize::canonicalize(file);
@@ -324,7 +339,6 @@ fn check_duplicates(file: &File, errors: &mut Vec<NormalizeError>) {
                     }
                 }
             }
-            Item::Error(_) => {}
         }
     }
 
@@ -347,6 +361,60 @@ fn check_duplicates(file: &File, errors: &mut Vec<NormalizeError>) {
                 name: name.clone(),
                 span: *span,
             });
+        }
+    }
+}
+
+/// Surface spec-deviation features (parsed but not implemented) as
+/// `Unsupported` errors instead of silently no-oping. Tracked in
+/// `spec_deviations.md`.
+fn check_unsupported(file: &File, errors: &mut Vec<NormalizeError>) {
+    use crate::ast::RuleBody;
+    fn walk_rule(body: &crate::ast::Spanned<RuleBody>, errors: &mut Vec<NormalizeError>) {
+        match &body.node {
+            RuleBody::If { then_branch, else_branch, .. } => {
+                walk_rule(then_branch, errors);
+                walk_rule(else_branch, errors);
+            }
+            RuleBody::Substitute(sub) => {
+                for inj in &sub.node.child_injections {
+                    if inj.node.tile_override.is_some() {
+                        errors.push(NormalizeError::Unsupported {
+                            feature: "child tile override (§7.3.4)",
+                            span: inj.span,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for item in &file.items {
+        match &item.node {
+            Item::Partition(p) => {
+                if p.tile_is_class {
+                    errors.push(NormalizeError::Unsupported {
+                        feature: "class-headed partition (§3.4)",
+                        span: p.tile.0.span,
+                    });
+                }
+                // §4.6 child tile-type override is parsed but not yet
+                // enforced; existing patterns (e.g. gold_spiral) declare
+                // overrides that happen to agree with topology inference,
+                // so silently accept rather than erroring. See
+                // spec_deviations.md.
+            }
+            Item::Pattern(pat) => {
+                for rule in &pat.rules {
+                    if rule.node.tile_is_class {
+                        errors.push(NormalizeError::Unsupported {
+                            feature: "class-level rule (§7.3.1)",
+                            span: rule.node.tile.0.span,
+                        });
+                    }
+                    walk_rule(&rule.node.body, errors);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -403,9 +471,7 @@ mod tests {
         // §3.1: a tile with no partition is rejected.
         let src = "tile quad { sides 4 canonical (0,0) (1,0) (1,1) (0,1) symmetry d4 }";
         let (file, _) = parse(src);
-        let result = normalize(file);
-        assert!(result.is_err());
-        let errs = result.err().unwrap();
+        let Err(errs) = normalize(file) else { panic!("tile without partition must error") };
         assert!(errs.iter().any(|e| matches!(e, NormalizeError::TileWithoutPartition { name, .. } if name == "quad")));
     }
 
@@ -413,9 +479,7 @@ mod tests {
     fn test_duplicate_tile_error() {
         let src = "tile a { sides 3 canonical (0,0) (1,0) (0.5,1) }\ntile a { sides 3 canonical (0,0) (1,0) (0.5,1) }";
         let (file, _) = parse(src);
-        let result = normalize(file);
-        assert!(result.is_err());
-        let errs = result.err().unwrap();
+        let Err(errs) = normalize(file) else { panic!("duplicate tile must error") };
         assert!(errs.iter().any(|e| matches!(e, NormalizeError::DuplicateTile { .. })));
     }
 }

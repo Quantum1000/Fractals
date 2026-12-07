@@ -15,9 +15,12 @@ pub fn check_acyclicity(
 ) -> Vec<String> {
     // Collect all declared function names (in source order for stable output).
     let mut funcs: Vec<String> = Vec::new();
+    let mut func_spans: HashMap<String, crate::ast::Span> = HashMap::new();
     for item in &file.items {
         if let Item::Function(f) = &item.node {
-            funcs.push(f.name.0.node.clone());
+            let name = f.name.0.node.clone();
+            func_spans.insert(name.clone(), f.name.0.span);
+            funcs.push(name);
         }
     }
 
@@ -30,7 +33,9 @@ pub fn check_acyclicity(
     for item in &file.items {
         if let Item::Function(f) = &item.node {
             let caller = f.name.0.node.clone();
-            collect_calls(&f.body, &funcs, adj.get_mut(&caller).unwrap());
+            let callees = adj.get_mut(&caller)
+                .expect("invariant: caller was inserted into adj above");
+            collect_calls(&f.body, &funcs, callees);
         }
     }
 
@@ -64,7 +69,8 @@ pub fn check_acyclicity(
         order.push(callee.clone());
         // Decrease in-degree of all callers that depended on this callee.
         for caller in adj_rev[&callee].clone() {
-            let d = in_degree.get_mut(&caller).unwrap();
+            let d = in_degree.get_mut(&caller)
+                .expect("invariant: every funcs[] name has an in_degree entry");
             *d -= 1;
             if *d == 0 {
                 queue.push_back(caller.clone());
@@ -78,7 +84,10 @@ pub fn check_acyclicity(
             .filter(|n| !order.contains(n))
             .cloned()
             .collect();
-        errors.push(NormalizeError::RecursiveFunction { cycle: remaining });
+        let span = remaining.first()
+            .and_then(|n| func_spans.get(n).copied())
+            .unwrap_or(crate::ast::Span { start: 0, end: 0 });
+        errors.push(NormalizeError::RecursiveFunction { cycle: remaining, span });
         return order; // partial order, still useful
     }
 

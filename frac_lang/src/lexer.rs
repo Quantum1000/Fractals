@@ -212,8 +212,9 @@ impl<'src> Lexer<'src> {
         let mut s = String::new();
         s.push(first);
 
-        while matches!(self.peek(), Some('0'..='9')) {
-            s.push(self.advance().unwrap());
+        while let Some(c @ '0'..='9') = self.peek() {
+            self.advance();
+            s.push(c);
         }
 
         // Fractional part: only consume `.digits` — not `.` alone (which would
@@ -222,14 +223,20 @@ impl<'src> Lexer<'src> {
             && matches!(self.peek2(), Some('0'..='9'));
 
         if is_float {
-            s.push(self.advance().unwrap()); // consume '.'
-            while matches!(self.peek(), Some('0'..='9')) {
-                s.push(self.advance().unwrap());
+            self.advance(); // consume '.'
+            s.push('.');
+            while let Some(c @ '0'..='9') = self.peek() {
+                self.advance();
+                s.push(c);
             }
-            let val: f64 = s.parse().unwrap_or(f64::NAN);
+            // Lexer grammar guarantees `[0-9]+\.[0-9]+`, which always parses
+            // as a finite f64 or infinity — never an Err.
+            let val: f64 = s.parse().expect("lexer-emitted float literal is parseable");
             Spanned::new(Token::Float(val), self.span(start))
         } else {
-            let val: u64 = s.parse().unwrap_or(0);
+            // Saturating on u64 overflow keeps the lexer infallible; the
+            // parser can later flag suspiciously-large literals if needed.
+            let val: u64 = s.parse().unwrap_or(u64::MAX);
             Spanned::new(Token::Int(val), self.span(start))
         }
     }
@@ -241,8 +248,10 @@ impl<'src> Lexer<'src> {
     fn lex_ident_or_keyword(&mut self, first: char, start: usize) -> Spanned<Token> {
         let mut s = String::new();
         s.push(first);
-        while matches!(self.peek(), Some(ch) if ch.is_alphanumeric() || ch == '_') {
-            s.push(self.advance().unwrap());
+        while let Some(c) = self.peek() {
+            if !(c.is_alphanumeric() || c == '_') { break; }
+            self.advance();
+            s.push(c);
         }
         let tok = keyword(&s).unwrap_or(Token::Ident(s));
         Spanned::new(tok, self.span(start))

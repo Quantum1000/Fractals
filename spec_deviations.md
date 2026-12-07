@@ -27,17 +27,18 @@ flag:
 - A class-level rule (`rule tile.class { … }`) is not yet used as a
   fallback for other tiles in the class.
 
-### §4.6 / §7.3.4 Slot Tile Assignment Semantics
+### §7.3.4 Child-Injection Tile Override
 
-The parser now accepts:
-- `child N = name : tile` and `child N : tile` in partition headers
-  (§4.6), stored as `ChildName.tile_override`.
-- `tile = expr` in child injection blocks (§7.3.4), stored as
-  `ChildInjection.tile_override`.
+`tile = expr` in child injection blocks is parsed and stored as
+`ChildInjection.tile_override`, but the normalizer rejects it as
+`Unsupported` rather than propagating it to child tile-type selection.
 
-These fields are parsed and stored but the normalizer/evaluator does not
-yet enforce the `SlotTileClassMismatch` constraint or propagate the
-override to child tile-type selection.
+The partition-header form (§4.6: `child N = name : tile` /
+`child N : tile`) *is* implemented — `topology.rs` uses the override to
+disambiguate when multiple tiles share the same affine class (e.g.
+`cut_tri` vs `corner_tri` in `gold_spiral.frac`). What remains
+unimplemented for both forms is the `SlotTileClassMismatch` validation,
+which only becomes observable once classes have multiple members.
 
 ### §8 Slot Order — Validation and Execution
 

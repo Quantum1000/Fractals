@@ -2,8 +2,7 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use frac_lang::normalizer::normalize;
-use frac_lang::parser::parse;
+use frac_lang::api::{normalize, parse};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();

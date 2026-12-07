@@ -52,7 +52,6 @@ fn print_item(p: &mut Printer, item: &Item) {
         Item::Partition(d) => print_partition_decl(p, d),
         Item::Function(f)  => print_function_decl(p, f),
         Item::Pattern(pat) => print_pattern_decl(p, pat),
-        Item::Error(e)     => p.line(&format!("# parse error: {}", e.message)),
     }
 }
 
@@ -283,6 +282,14 @@ pub fn fmt_expr(expr: &Expr) -> String {
             let inner: Vec<String> = idxs.iter().map(|i| i.node.to_string()).collect();
             format!("perm [{}]", inner.join(", "))
         }
+        Expr::ListLiteral(elems)  => {
+            let inner: Vec<String> = elems.iter().map(|e| fmt_expr(&e.node)).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Expr::Index(x, i) => format!("{}[{}]", fmt_postfix_operand(x), fmt_expr(&i.node)),
+        Expr::Len(x)         => format!("len({})",    fmt_expr(&x.node)),
+        Expr::Concat(a, b)   => format!("concat({}, {})", fmt_expr(&a.node), fmt_expr(&b.node)),
+        Expr::Append(x, e)   => format!("append({}, {})", fmt_expr(&x.node), fmt_expr(&e.node)),
 
         Expr::Var(v)              => v.0.node.clone(),
         Expr::PosX                => "pos.x".into(),
@@ -339,8 +346,6 @@ pub fn fmt_expr(expr: &Expr) -> String {
             let arg_strs: Vec<String> = args.iter().map(|a| fmt_expr(&a.node)).collect();
             format!("{}({})", func.0.node, arg_strs.join(", "))
         }
-
-        Expr::Error(e) => format!("/* error: {} */", e.message),
     }
 }
 
@@ -377,6 +382,16 @@ fn fmt_binop(lhs: &Spanned<Expr>, op: &str, rhs: &Spanned<Expr>, op_prec: u8) ->
 
 fn fmt_unary_operand(e: &Spanned<Expr>) -> String {
     if precedence(&e.node) < 8 {
+        format!("({})", fmt_expr(&e.node))
+    } else {
+        fmt_expr(&e.node)
+    }
+}
+
+/// Operand of a postfix `[i]` accessor — parenthesize anything that isn't a
+/// primary expression so `(a + b)[0]` doesn't reprint as `a + b[0]`.
+fn fmt_postfix_operand(e: &Spanned<Expr>) -> String {
+    if precedence(&e.node) < 9 {
         format!("({})", fmt_expr(&e.node))
     } else {
         fmt_expr(&e.node)
@@ -463,6 +478,16 @@ mod tests {
         round_trip("fn f(a, b, c) { a + b * c }");
         round_trip("fn f(a, b, c) { (a + b) * c }");
         round_trip("fn f(a, b, c) { a ? b ? c }");
+    }
+
+    #[test]
+    fn list_round_trip() {
+        round_trip("fn f(x) { [1, 2, 3] }");
+        round_trip("fn f(x) { x[0] }");
+        round_trip("fn f(x, y) { concat(x, y) }");
+        round_trip("fn f(x, e) { append(x, e) }");
+        round_trip("fn f(x) { len(x) }");
+        round_trip("fn f(x) { concat([1.0, 2.0], [3.0]) }");
     }
 
     #[test]

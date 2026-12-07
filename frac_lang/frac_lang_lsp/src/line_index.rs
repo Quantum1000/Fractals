@@ -1,4 +1,4 @@
-use frac_lang::ast::Span;
+use frac_lang::api::Span;
 use tower_lsp::lsp_types::{Position, Range};
 
 pub struct LineIndex {

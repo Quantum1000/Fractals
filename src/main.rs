@@ -5,8 +5,9 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::fs;
 
-use frac_lang::normalizer::{self, NormalizedFile, NormalizeError};
-use frac_lang::evaluator::{self, EvalConfig, RenderTree};
+use frac_lang::api::{self as frac_api, EvalConfig, NormalizeError, NormalizedFile, ParseError, RenderTree};
+use frac_lang::evaluator;
+use frac_lang::normalizer;
 
 // Add Serialize/Deserialize to our existing structs
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
@@ -406,6 +407,7 @@ struct FractalApp {
     active_mode: AppMode,
     frac_normalized: Option<NormalizedFile>,
     frac_errors: Vec<NormalizeError>,
+    frac_parse_errors: Vec<ParseError>,
     frac_preview_texture: Option<egui::TextureHandle>,
     frac_max_depth: u32,
     frac_output_size: u32,
@@ -428,6 +430,7 @@ impl FractalApp {
             active_mode: AppMode::Classic,
             frac_normalized: None,
             frac_errors: Vec::new(),
+            frac_parse_errors: Vec::new(),
             frac_preview_texture: None,
             frac_max_depth: 6,
             frac_output_size: 512,
@@ -646,15 +649,15 @@ impl FractalApp {
                     self.update_status(ctx, &format!("Failed to read file: {e}"), true);
                 }
                 Ok(src) => {
-                    let (file, parse_errs) = frac_lang::parser::parse(&src);
+                    let (file, parse_errs) = frac_api::parse(&src);
                     if !parse_errs.is_empty() {
-                        self.frac_errors = parse_errs.into_iter()
-                            .map(|e| NormalizeError::ParseErrors(vec![e]))
-                            .collect();
+                        self.frac_parse_errors = parse_errs;
+                        self.frac_errors.clear();
                         self.frac_normalized = None;
                         self.update_status(ctx, "Parse errors — see error panel", true);
                         return;
                     }
+                    self.frac_parse_errors.clear();
                     match normalizer::normalize(file) {
                         Ok(nf) => {
                             self.frac_errors.clear();
@@ -928,10 +931,13 @@ impl eframe::App for FractalApp {
                 if ui.button("Export PNG").clicked() {
                     self.export_frac_preview(ctx);
                 }
-                if !self.frac_errors.is_empty() {
+                if !self.frac_errors.is_empty() || !self.frac_parse_errors.is_empty() {
                     ui.separator();
                     ui.colored_label(egui::Color32::RED, "Errors:");
                     egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        for e in &self.frac_parse_errors {
+                            ui.label(format!("parse: {}", e.message));
+                        }
                         for e in &self.frac_errors {
                             ui.label(e.to_string());
                         }

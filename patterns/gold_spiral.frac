@@ -65,41 +65,73 @@ partition corner_tri.sierpinski {
     child 3 = tr : corner_tri
 }
 
+fn divide(range, t) {
+    [step_in(range,t), step_out(range,t)]
+}
+fn step_in(range, t) {
+    [range[0], l_lerp(range, t)]
+}
+fn step_out(range, t) {
+    [l_lerp(range, t), range[1]]
+}
+fn step_center(range, t) {
+    [l_lerp(range, t/2), l_lerp(range, 1-t/2)]
+}
+
+fn l_lerp(range, t) {
+    lerp(range[0], range[1], t)
+}
+
+fn avg(range) {
+    (range[0] + range[1])/2
+}
+
+fn color_lerp(c1, c2, t) {
+    [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)]
+}
+
+fn compound_lerp(c1, c2, c3, c4, t1, t2){
+    color_lerp(color_lerp(c1, c2, t1), color_lerp(c3, c4, t1), t2)
+}
+
+fn color_f(out_spiral, in_spiral, out_edge, in_edge, depth_color, spiral, in, depth_r) {
+    color_lerp(depth_color, compound_lerp(out_spiral, in_spiral, out_edge, in_edge, avg(spiral), avg(in)), depth_r)   
+}
+
+
 pattern {
     root gold_rect
 
     state {
-        r     = 0.0
-        g     = 0.0
-        b     = 0.0
-        a     = 0.0
-        blend = 1.0
-        bf    = 0.0
-        d     = 0.7
+        out_spiral = [0.7, 0.5, 0]
+        in_spiral = [1, 1, 1]
+        out_edge = [0, 0, 1]
+        in_edge = [0, 0, 0.2]
+        depth_color = [0, 0, 0]
+        spiral = [0, 1]
+        in = [0, 1]
+        depth_r = 1
+        backwards = 0
         p     = perm [0, 1, 2, 3]
     }
 
     # I want the spiral to be gold, fading to white in the center, surrounded by black and dark blue
     # 0.7, 0.5, 0 to 1, 1, 1 (gold to white)
-    # 
+    # 0, 0, 1 to 0, 0, 0 (blue to black)
+    # blend between those to get all values
 
-    color (r, g, b, 1)
+    color (color_f(out_spiral, in_spiral, out_edge, in_edge, depth_color, spiral, in, depth_r)[0]?1, 
+    color_f(out_spiral, in_spiral, out_edge, in_edge, depth_color, spiral, in, depth_r)[1]?0, 
+    color_f(out_spiral, in_spiral, out_edge, in_edge, depth_color, spiral, in, depth_r)[2]?1, 
+    1)
 
     rule gold_rect {
         -> gold_rect.gold_split {
-            bf = 1.0 - (1.0 - blend) * a
-            blend = blend * d
             child sq {
-                r = lerp(r, 0.0, bf)
-                g = lerp(g, 0.0, bf)
-                b = lerp(b, 0.0, bf)
-                a = 1.0 - bf
+                spiral = step_in(spiral, 0.3)
             }
             child rc {
-                r = lerp(r, 0.0, bf)
-                g = lerp(g, 0.0, bf)
-                b = lerp(b, 1.0, bf)
-                a = 1.0
+                spiral = step_out(spiral, 0.3)
                 alignment = d4.r180
             }
         }
@@ -107,80 +139,53 @@ pattern {
 
     rule square {
         -> square.corner_cut {
-            bf = 1.0 - (1.0 - blend) * a
-            blend = blend * d
             child corner {
-                r = lerp(r, 0.0, bf)
-                g = lerp(g, 0.0, bf)
-                b = lerp(b, 0.0, bf)
-                a = 1.0 - bf
+                deferred_in = true
             }
             child inner {
-                r = lerp(r, 0.0, bf)
-                g = lerp(g, 0.0, bf)
-                b = lerp(b, 1.0, bf)
-                a = 1.0
+                in = step_out(in, 0.5)
             }
         }
     }
 
     rule cut_tri {
         -> cut_tri.cut_more {
-            bf = 1.0 - (1.0 - blend) * a
-            blend = blend * d
             child corner {
-                r = lerp(r, 0.5, bf)
-                g = lerp(g, 0.4, bf)
-                b = lerp(b, 0.0, bf)
-                a = 1.0
+                in = step_out(in, 0.5)
             }
             child inner {
-                r = lerp(r, 0.0, bf)
-                g = lerp(g, 0.0, bf)
-                b = lerp(b, 1.0, bf)
-                a = 1.0
+                backwards = 1
+                in = if deferred_in {step_out(step_in(in, 0.5), 0.5)} else {step_out(in, 0.5)}
+                deferred_in = false
             }
             child left_cut{
-                r = lerp(r, 0.0, bf)
-                g = lerp(g, 0.0, bf)
-                b = lerp(b, 0.0, bf)
-                a = 1
+                spiral = step_in(spiral, 0.5)
+                in = step_in(in, 0.5)
             }
             child right_cut{
-                r = lerp(r, 0.0, bf)
-                g = lerp(g, 0.0, bf)
-                b = lerp(b, 1.0, bf)
-                a = 1.0
+                spiral = step_out(spiral, 0.5)
+                in = step_in(in, 0.5)
             }
         }
     }
 
     rule corner_tri -> corner_tri.sierpinski {
-        bf = 1.0 - (1.0 - blend) * a
-        blend = blend * d
         child tl {
-            r = lerp(r, 1.0, bf)
-            g = lerp(g, 0.8, bf)
-            b = lerp(b, 0.0, bf)
-            a = 1.0
+            spiral = step_center(spiral, 0.5)
+            in = divide(in, 0.5)[1-backwards]
         }
         child c {
-            r = lerp(r, 0.0, bf)
-            g = lerp(g, 0.0, bf)
-            b = lerp(b, 0.0, bf)
-            a = 1.0
+            spiral = step_center(spiral, 0.5)
+            in = step_center(in, 0.5)
+            depth_r = depth_r * 0.7
         }
         child bl {
-            r = lerp(r, 0.0, bf)
-            g = lerp(g, 0.0, bf)
-            b = lerp(b, 1.0, bf)
-            a = 1.0
+            spiral = step_in(spiral, 0.5)
+            in = divide(in, 0.5)[backwards]
         }
         child tr {
-            r = lerp(r, 0.0, bf)
-            g = lerp(g, 0.0, bf)
-            b = lerp(b, 1.0, bf)
-            a = 1.0
+            spiral = step_out(spiral, 0.5)
+            in = divide(in, 0.5)[backwards]
         }
     }
 }

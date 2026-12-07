@@ -19,7 +19,6 @@ pub fn canonicalize(file: File) -> File {
     let mut partitions: Vec<Spanned<Item>> = Vec::new();
     let mut functions: Vec<Spanned<Item>> = Vec::new();
     let mut patterns: Vec<Spanned<Item>> = Vec::new();
-    let mut other: Vec<Spanned<Item>> = Vec::new();
 
     for item in file.items {
         match &item.node {
@@ -27,7 +26,6 @@ pub fn canonicalize(file: File) -> File {
             Item::Partition(_) => partitions.push(item),
             Item::Function(_)  => functions.push(item),
             Item::Pattern(_)   => patterns.push(item),
-            Item::Error(_)     => other.push(item),
         }
     }
 
@@ -71,7 +69,6 @@ pub fn canonicalize(file: File) -> File {
     }
     all_items.extend(functions);
     all_items.extend(patterns);
-    all_items.extend(other);
 
     let canonical = File { items: all_items };
 

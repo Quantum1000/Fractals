@@ -182,7 +182,56 @@ pub fn eval(expr: &Expr, ctx: &EvalContext) -> Option<Value> {
             eval(&body.node, &call_ctx)
         }
 
-        Error(_) => Option::None,
+        // List literal — evaluate each element (preserving `none`).
+        ListLiteral(elems) => {
+            let items: Vec<Option<Value>> = elems.iter().map(|e| eval(&e.node, ctx)).collect();
+            Some(Value::List(items))
+        }
+        // Indexing: `x[i]`. Out-of-range or non-integer index → none.
+        Index(x, i) => {
+            let lst = match eval(&x.node, ctx)? {
+                Value::List(v) => v,
+                _ => return Option::None,
+            };
+            let idx = eval_float(&i.node, ctx)?;
+            if !idx.is_finite() || idx < 0.0 || idx.fract() != 0.0 {
+                return Option::None;
+            }
+            let k = idx as usize;
+            lst.get(k).cloned().flatten()
+        }
+        // `len(x)` — list length as float; non-list / none → none.
+        Len(x) => {
+            match eval(&x.node, ctx)? {
+                Value::List(v) => Some(Value::Float(v.len() as f64)),
+                _ => Option::None,
+            }
+        }
+        // `concat(a, b)`.
+        Concat(a, b) => {
+            let va = eval(&a.node, ctx)?;
+            let vb = eval(&b.node, ctx)?;
+            match (va, vb) {
+                (Value::List(mut la), Value::List(lb)) => {
+                    la.extend(lb);
+                    Some(Value::List(la))
+                }
+                _ => Option::None,
+            }
+        }
+        // `append(x, e)`.
+        Append(x, e) => {
+            let v = eval(&x.node, ctx)?;
+            let ev = eval(&e.node, ctx);
+            match v {
+                Value::List(mut l) => {
+                    l.push(ev);
+                    Some(Value::List(l))
+                }
+                _ => Option::None,
+            }
+        }
+
     }
 }
 
