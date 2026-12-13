@@ -24,15 +24,19 @@
       "patterns": [
         {
           "name": "keyword.control.frac",
-          "match": "\\b(tile|partition|pattern|rule|state|color|root|edge|cut|sides|canonical|symmetry|child|slot_order|alignment|fn|if|else|perm)\\b"
+          "match": "\\b(tile|partition|struct|scheme|params|use|as|mut|let|shade|on_split|pattern|rule|state|color|root|edge|interior|cut|sides|canonical|symmetry|child|slot_order|alignment|fn|if|else|perm)\\b"
+        },
+        {
+          "name": "storage.type.frac",
+          "match": "\\b(float|bool|vec2|vec3|vec4|list|group_elem|tile_ref)\\b"
         },
         {
           "name": "support.function.builtin.frac",
-          "match": "\\b(sin|cos|exp|sqrt|abs|log|lerp|clamp)\\b"
+          "match": "\\b(sin|cos|exp|sqrt|abs|log|lerp|clamp|rgb|rgba|length|dot|min|max|smoothstep|compose|inverse|len|concat|append)\\b"
         },
         {
           "name": "variable.language.frac",
-          "match": "\\b(pos_x|pos_y|scale|orientation|shear|stretch|depth|random)\\b"
+          "match": "\\b(pos|pos_x|pos_y|local|scale|orientation|shear|stretch|depth|random)\\b"
         }
       ]
     },
@@ -56,14 +60,14 @@
       "patterns": [
         {
           "name": "keyword.operator.frac",
-          "match": "->|--|=>|==|!=|<=|>=|&&|\\|\\||\\?|=|<|>|\\+|-|\\*|/"
+          "match": "->|--|\\.\\.|=>|==|!=|<=|>=|&&|\\|\\||\\?|=|<|>|\\+|-|\\*|/|!"
         }
       ]
     },
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(tile|partition|fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "match": "\\b(tile|partition|struct|scheme|use|fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.control.frac" },
             "2": { "name": "entity.name.type.frac" }

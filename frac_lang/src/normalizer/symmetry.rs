@@ -103,15 +103,29 @@ pub fn infer_symmetry(pts: &[geom::Point2]) -> SymmetryGroup {
 pub(super) fn is_affine_symmetry(pts: &[geom::Point2], perm: &[usize]) -> bool {
     let n = pts.len();
     if n == 0 || perm.len() != n { return n == perm.len(); }
+    let scale = {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &[x, y] in pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        (max_x - min_x).max(max_y - min_y).max(1e-9)
+    };
+    let tol = (scale * 5e-4).max(1e-6);
     if n < 3 {
-        return (0..n).all(|i| geom::dist(pts[i], pts[perm[i]]) < 1e-6);
+        return (0..n).all(|i| geom::dist(pts[i], pts[perm[i]]) < tol);
     }
     let src = [pts[0], pts[1], pts[2]];
     let dst = [pts[perm[0]], pts[perm[1]], pts[perm[2]]];
     let Some(t) = geom::fit_affine_3(src, dst) else { return false; };
     for i in 3..n {
         let mapped = geom::apply_transform(&t, pts[i]);
-        if geom::dist(mapped, pts[perm[i]]) > 1e-6 { return false; }
+        if geom::dist(mapped, pts[perm[i]]) > tol { return false; }
     }
     true
 }

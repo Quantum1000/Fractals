@@ -20,11 +20,13 @@ pub struct Parser {
     pub(super) tokens: Vec<Spanned<Token>>,
     pub(super) pos: usize,
     pub(super) errors: Vec<ParseError>,
+    /// Disables `Name { ... }` struct literals while parsing `if` conditions.
+    pub(super) allow_struct_literal: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned<Token>>) -> Self {
-        Self { tokens, pos: 0, errors: Vec::new() }
+        Self { tokens, pos: 0, errors: Vec::new(), allow_struct_literal: true }
     }
 
     // -----------------------------------------------------------------------
@@ -37,6 +39,11 @@ impl Parser {
 
     pub(super) fn peek2(&self) -> &Spanned<Token> {
         let idx = (self.pos + 1).min(self.tokens.len() - 1);
+        &self.tokens[idx]
+    }
+
+    pub(super) fn peek3(&self) -> &Spanned<Token> {
+        let idx = (self.pos + 2).min(self.tokens.len() - 1);
         &self.tokens[idx]
     }
 
@@ -128,6 +135,7 @@ impl Parser {
     pub(super) fn expect_var_ref(&mut self)       -> VarRef       { VarRef(self.expect_ident()) }
     pub(super) fn expect_func_ref(&mut self)      -> FuncRef      { FuncRef(self.expect_ident()) }
     pub(super) fn expect_child_name_ref(&mut self) -> ChildNameRef { ChildNameRef(self.expect_ident()) }
+    pub(super) fn expect_type_ref(&mut self)      -> TypeRef      { TypeRef(self.expect_ident()) }
 
     // -----------------------------------------------------------------------
     // Top-level parse
@@ -140,12 +148,14 @@ impl Parser {
             let item = match &self.peek().node.clone() {
                 Token::KwTile      => Item::Tile(self.parse_tile_decl()),
                 Token::KwPartition => Item::Partition(self.parse_partition_decl()),
+                Token::KwStruct    => Item::Struct(self.parse_struct_decl()),
+                Token::KwScheme    => Item::Scheme(self.parse_scheme_decl()),
                 Token::KwFn        => Item::Function(self.parse_function_decl()),
                 Token::KwPattern   => Item::Pattern(self.parse_pattern_decl()),
                 _ => {
                     let span = self.current_span();
                     self.error(
-                        format!("expected `tile`, `partition`, `fn`, or `pattern`, found {}", self.peek().node.describe()),
+                        format!("expected `tile`, `partition`, `struct`, `scheme`, `fn`, or `pattern`, found {}", self.peek().node.describe()),
                         span,
                     );
                     self.recover_to_item_start();
@@ -163,7 +173,13 @@ impl Parser {
     fn recover_to_item_start(&mut self) {
         loop {
             match &self.peek().node {
-                Token::KwTile | Token::KwPartition | Token::KwFn | Token::KwPattern | Token::Eof => break,
+                Token::KwTile
+                | Token::KwPartition
+                | Token::KwStruct
+                | Token::KwScheme
+                | Token::KwFn
+                | Token::KwPattern
+                | Token::Eof => break,
                 _ => { self.advance(); }
             }
         }
@@ -196,6 +212,34 @@ pub fn parse(src: &str) -> (File, Vec<ParseError>) {
     let mut parser = Parser::new(tokens);
     let file = parser.parse_file();
     (file, parser.errors)
+}
+
+/// Parse a standalone scalar geometry expression (e.g. `"1 / phi"`, `"1 / sqrt(2)"`, `"1/3"`).
+pub fn parse_geom_scalar_str(src: &str) -> Result<GeomScalar, String> {
+    let tokens = Lexer::tokenize(src);
+    let mut parser = Parser::new(tokens);
+    let scalar = parser.parse_geom_scalar();
+    if !parser.at(&Token::Eof) {
+        return Err(format!("unexpected trailing token: {}", parser.peek().node.describe()));
+    }
+    if let Some(err) = parser.errors.first() {
+        return Err(err.message.clone());
+    }
+    Ok(scalar)
+}
+
+/// Parse a standalone point geometry expression (e.g. `"lerp(v0, v1, 1 / phi)"`).
+pub fn parse_geom_point_str(src: &str) -> Result<GeomPoint, String> {
+    let tokens = Lexer::tokenize(src);
+    let mut parser = Parser::new(tokens);
+    let pt = parser.parse_geom_point();
+    if !parser.at(&Token::Eof) {
+        return Err(format!("unexpected trailing token: {}", parser.peek().node.describe()));
+    }
+    if let Some(err) = parser.errors.first() {
+        return Err(err.message.clone());
+    }
+    Ok(pt)
 }
 
 // ---------------------------------------------------------------------------
@@ -303,8 +347,8 @@ mod tests {
         let (file, _) = parse(src);
         let Item::Pattern(ref p) = file.items[0].node else { panic!() };
         let RuleBody::Substitute(ref sub) = p.rules[0].node.body.node else { panic!() };
-        let upd = &sub.node.updates[0];
-        assert!(matches!(upd.node.value.node, Expr::GroupElem { .. }));
+        let Stmt::Assign { ref value, .. } = sub.node.stmts[0].node else { panic!() };
+        assert!(matches!(value.node, Expr::GroupElem { .. }));
     }
 
     #[test]
@@ -312,7 +356,8 @@ mod tests {
         let src = "pattern { root q state {} color (r ? 0, 0, 0, 1) rule q -> q.s {} }";
         let (file, _) = parse(src);
         let Item::Pattern(ref p) = file.items[0].node else { panic!() };
-        assert!(matches!(p.color.node.r.node, Expr::NullCoalesce(_, _)));
+        let ShadeSpec::LegacyColor(ref ce) = p.shade.node else { panic!() };
+        assert!(matches!(ce.node.r.node, Expr::NullCoalesce(_, _)));
     }
 
     #[test]

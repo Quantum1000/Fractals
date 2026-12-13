@@ -15,7 +15,7 @@ current implementation calls `fit_affine_to_polygon` directly, which is
 semantically equivalent (affine-fit succeeds iff invariants match) but
 does not use the stored `NormalizedTile.invariants` as the spec describes.
 
-### §3.4 / §7.3.1 Class-Level Semantics (Partition and Rule Bodies)
+### §3.4 / §7.5.1 Class-Level Semantics (Partition and Rule Bodies)
 
 The parser now accepts `partition tile.class.name { … }` and
 `rule tile.class { … }` and stores `tile_is_class: bool` on
@@ -27,7 +27,7 @@ flag:
 - A class-level rule (`rule tile.class { … }`) is not yet used as a
   fallback for other tiles in the class.
 
-### §7.3.4 Child-Injection Tile Override
+### §7.5.4 Child-Injection Tile Override
 
 `tile = expr` in child injection blocks is parsed and stored as
 `ChildInjection.tile_override`, but the normalizer rejects it as
@@ -40,13 +40,15 @@ disambiguate when multiple tiles share the same affine class (e.g.
 unimplemented for both forms is the `SlotTileClassMismatch` validation,
 which only becomes observable once classes have multiple members.
 
-### §8 Slot Order — Validation and Execution
+### §8 Slot Order — Static Validation
 
-`slot_order` is parsed and type-checked (must be `perm` or
-`group_elem`). The `§8.4` validity checks (`SlotOrderLengthMismatch`,
-`SlotOrderUnusedTile`, `SlotOrderUnusedClass`, `SlotOrderClassMismatch`)
-are not yet implemented. The evaluator does not yet apply slot
-permutations.
+`slot_order` is parsed, type-checked (must be `perm` or `group_elem`),
+and executed in source order in both the reference evaluator and the
+compiled VM (including `TileClassRef::All`, `Tile`, and `Class` with
+claiming semantics). The `§8.4` static validity checks
+(`SlotOrderLengthMismatch`, `SlotOrderUnusedTile`,
+`SlotOrderUnusedClass`, `SlotOrderClassMismatch`) are not yet
+implemented.
 
 ### Canonical Rewrite on Save
 

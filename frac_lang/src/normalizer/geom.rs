@@ -62,6 +62,373 @@ pub fn ensure_ccw(mut poly: Vec<Point2>) -> Vec<Point2> {
     poly
 }
 
+/// True if `poly` is a convex polygon (all non-colinear turns share the same sign).
+pub fn is_convex(poly: &[Point2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return true;
+    }
+    let mut sign = 0.0_f64;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let c = poly[(i + 2) % n];
+        let z = cross(sub(b, a), sub(c, b));
+        if z.abs() > EPS {
+            if sign == 0.0 {
+                sign = z;
+            } else if sign * z < 0.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Squared Euclidean distance from point `p` to closed segment `ab`.
+#[inline]
+pub fn point_to_segment_dist_sq(p: Point2, a: Point2, b: Point2) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-24 {
+        let dx = p[0] - a[0];
+        let dy = p[1] - a[1];
+        return dx * dx + dy * dy;
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let dx = p[0] - (a[0] + t * abx);
+    let dy = p[1] - (a[1] + t * aby);
+    dx * dx + dy * dy
+}
+
+/// Even-odd ray-casting point-in-polygon test (handles convex and concave simple polygons).
+/// Points on the boundary (within 1e-9) count as inside.
+pub fn point_in_polygon(pt: Point2, poly: &[Point2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[j];
+        if point_to_segment_dist_sq(pt, a, b) <= 1e-18 {
+            return true;
+        }
+        if ((a[1] > pt[1]) != (b[1] > pt[1]))
+            && (pt[0] < a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Signed Euclidean distance from `pt` to the boundary of simple polygon `poly`:
+/// positive when strictly inside, negative when outside, `0.0` on the boundary.
+pub fn signed_distance_to_polygon(pt: Point2, poly: &[Point2]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return f64::NEG_INFINITY;
+    }
+    let mut min_dist_sq = f64::INFINITY;
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[j];
+        let d2 = point_to_segment_dist_sq(pt, a, b);
+        if d2 < min_dist_sq {
+            min_dist_sq = d2;
+        }
+        if ((a[1] > pt[1]) != (b[1] > pt[1]))
+            && (pt[0] < a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    let d = min_dist_sq.sqrt();
+    if d <= 1e-12 {
+        0.0
+    } else if inside {
+        d
+    } else {
+        -d
+    }
+}
+
+/// Area-weighted centroid (center of mass) of a simple polygon.
+/// Falls back to vertex-average `centroid` if the area is degenerate.
+pub fn area_centroid(poly: &[Point2]) -> Point2 {
+    let n = poly.len();
+    if n < 3 {
+        return centroid(poly);
+    }
+    let mut a2 = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..n {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % n];
+        let c = cross(p0, p1);
+        a2 += c;
+        cx += (p0[0] + p1[0]) * c;
+        cy += (p0[1] + p1[1]) * c;
+    }
+    if a2.abs() < 1e-15 {
+        centroid(poly)
+    } else {
+        let denom = 3.0 * a2;
+        [cx / denom, cy / denom]
+    }
+}
+
+/// Ear-clipping triangulation of a simple (convex or concave) polygon.
+/// Handles both CCW and CW winding. Returns triangle vertex index triples (`u32`).
+pub fn triangulate_indices(poly: &[Point2]) -> Vec<u32> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![0, 1, 2];
+    }
+
+    let mut ring: Vec<usize> = (0..n).collect();
+    if signed_area(poly) < 0.0 {
+        ring.reverse();
+    }
+
+    let mut indices = Vec::with_capacity((n - 2) * 3);
+    let mut guard = n * n;
+
+    while ring.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = ring.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = ring[(i + m - 1) % m];
+            let curr = ring[i];
+            let next = ring[(i + 1) % m];
+            let a = poly[prev];
+            let b = poly[curr];
+            let c = poly[next];
+
+            // Must be a strictly convex (CCW) ear corner.
+            if cross2_pts(a, b, c) <= 1e-12 {
+                continue;
+            }
+            // No other polygon vertex may lie inside or on triangle (a, b, c).
+            let mut contains_other = false;
+            for &vi in &ring {
+                if vi == prev || vi == curr || vi == next { continue; }
+                if point_in_tri(poly[vi], a, b, c) {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if !contains_other {
+                indices.push(prev as u32);
+                indices.push(curr as u32);
+                indices.push(next as u32);
+                ring.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Degenerate fallback: fan from ring[0].
+            for i in 1..(ring.len() - 1) {
+                indices.push(ring[0] as u32);
+                indices.push(ring[i] as u32);
+                indices.push(ring[i + 1] as u32);
+            }
+            return indices;
+        }
+    }
+
+    if ring.len() == 3 {
+        indices.push(ring[0] as u32);
+        indices.push(ring[1] as u32);
+        indices.push(ring[2] as u32);
+    }
+
+    indices
+}
+
+#[inline]
+fn cross2_pts(a: Point2, b: Point2, c: Point2) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+#[inline]
+fn point_in_tri(p: Point2, a: Point2, b: Point2, c: Point2) -> bool {
+    let c1 = cross2_pts(a, b, p);
+    let c2 = cross2_pts(b, c, p);
+    let c3 = cross2_pts(c, a, p);
+    c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+}
+
+/// Pole of inaccessibility (visual center) of a simple polygon:
+/// returns `(center, radius)` of the largest inscribed circle inside `poly`.
+///
+/// Seeds candidates from the area centroid and ear-triangle incenters/centroids,
+/// then refines via quadtree branch-and-bound (Mapbox `polylabel` algorithm) so
+/// it reliably finds a strictly interior point even for thin concave slivers.
+pub fn pole_of_inaccessibility(poly: &[Point2]) -> (Point2, f64) {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    let n = poly.len();
+    if n < 3 {
+        return (if n == 0 { [0.0, 0.0] } else { centroid(poly) }, 0.0);
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in poly {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    let max_dim = width.max(height);
+    if max_dim < 1e-12 {
+        return (poly[0], 0.0);
+    }
+    let precision = (max_dim * 1e-4).max(1e-9);
+
+    let mut best_pt = area_centroid(poly);
+    let mut best_d = signed_distance_to_polygon(best_pt, poly);
+
+    let mut consider = |p: Point2| {
+        let d = signed_distance_to_polygon(p, poly);
+        if d > best_d {
+            best_pt = p;
+            best_d = d;
+        }
+    };
+
+    // Bounding-box center
+    consider([(min_x + max_x) * 0.5, (min_y + max_y) * 0.5]);
+
+    // Ear-triangle centroids & incenters guarantee an interior seed even for very thin arms.
+    let tris = triangulate_indices(poly);
+    for tri in tris.chunks_exact(3) {
+        let a = poly[tri[0] as usize];
+        let b = poly[tri[1] as usize];
+        let c = poly[tri[2] as usize];
+        consider([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0]);
+        let la = dist(b, c);
+        let lb = dist(c, a);
+        let lc = dist(a, b);
+        let perim = la + lb + lc;
+        if perim > 1e-12 {
+            consider([
+                (la * a[0] + lb * b[0] + lc * c[0]) / perim,
+                (la * a[1] + lb * b[1] + lc * c[1]) / perim,
+            ]);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Cell {
+        x: f64,
+        y: f64,
+        h: f64,
+        max_d: f64,
+    }
+    impl PartialEq for Cell {
+        fn eq(&self, other: &Self) -> bool {
+            self.max_d.to_bits() == other.max_d.to_bits()
+                && self.x.to_bits() == other.x.to_bits()
+                && self.y.to_bits() == other.y.to_bits()
+                && self.h.to_bits() == other.h.to_bits()
+        }
+    }
+    impl Eq for Cell {}
+    impl PartialOrd for Cell {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Cell {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.max_d
+                .total_cmp(&other.max_d)
+                .then_with(|| self.x.total_cmp(&other.x))
+                .then_with(|| self.y.total_cmp(&other.y))
+                .then_with(|| self.h.total_cmp(&other.h))
+        }
+    }
+
+    let make_cell = |x: f64, y: f64, h: f64, best_pt: &mut Point2, best_d: &mut f64| -> Cell {
+        let d = signed_distance_to_polygon([x, y], poly);
+        if d > *best_d {
+            *best_pt = [x, y];
+            *best_d = d;
+        }
+        Cell { x, y, h, max_d: d + h * std::f64::consts::SQRT_2 }
+    };
+
+    let cell_size = width.min(height).max(max_dim / 32.0);
+    let h0 = cell_size * 0.5;
+    let mut heap = BinaryHeap::new();
+
+    let mut x = min_x;
+    while x < max_x {
+        let mut y = min_y;
+        while y < max_y {
+            let cell = make_cell(x + h0, y + h0, h0, &mut best_pt, &mut best_d);
+            heap.push(cell);
+            y += cell_size;
+        }
+        x += cell_size;
+    }
+
+    let mut iters = 0usize;
+    while let Some(cell) = heap.pop() {
+        if cell.max_d - best_d <= precision || iters >= 4096 {
+            break;
+        }
+        iters += 1;
+        let h = cell.h * 0.5;
+        if h <= 1e-12 {
+            continue;
+        }
+        for &(dx, dy) in &[(-h, -h), (h, -h), (-h, h), (h, h)] {
+            let child = make_cell(cell.x + dx, cell.y + dy, h, &mut best_pt, &mut best_d);
+            if child.max_d > best_d + precision {
+                heap.push(child);
+            }
+        }
+    }
+
+    (best_pt, best_d.max(0.0))
+}
+
+/// Return a representative interior point of `poly`.
+///
+/// For convex polygons this returns the vertex-average `centroid` (preserving
+/// exact backwards-compatibility with existing patterns). For concave polygons
+/// this returns the pole of inaccessibility (largest inscribed circle center),
+/// guaranteeing the point lies strictly inside the polygon.
+pub fn interior_point(poly: &[Point2]) -> Point2 {
+    if poly.len() < 3 || is_convex(poly) {
+        centroid(poly)
+    } else {
+        pole_of_inaccessibility(poly).0
+    }
+}
+
 // ── Segment intersection ──────────────────────────────────────────────────────
 
 /// Parametric intersection of open segments AB and CD.
@@ -161,6 +528,61 @@ pub fn fit_affine_3(src: [Point2; 3], dst: [Point2; 3]) -> Option<[f64; 6]> {
     Some([a, b, c, d, e, f])
 }
 
+/// Fit the least-squares 2D affine transform mapping `src[i] -> dst[i]` across all
+/// `n >= 3` vertex pairs (identical to `fit_affine_3` when `n == 3`, and avoids
+/// 3-point noise amplification when `n >= 4`).
+pub fn fit_affine_lsq(src: &[Point2], dst: &[Point2]) -> Option<[f64; 6]> {
+    let n = src.len();
+    if n < 3 || dst.len() != n {
+        return None;
+    }
+    if n == 3 {
+        return fit_affine_3([src[0], src[1], src[2]], [dst[0], dst[1], dst[2]]);
+    }
+    // Normal equations: M * [a, b, c]^T = rx, M * [d, e, f]^T = ry
+    let mut m = [[0.0f64; 3]; 3];
+    let mut rx = [0.0f64; 3];
+    let mut ry = [0.0f64; 3];
+    for i in 0..n {
+        let v = [src[i][0], src[i][1], 1.0];
+        for r in 0..3 {
+            rx[r] += v[r] * dst[i][0];
+            ry[r] += v[r] * dst[i][1];
+            for c in 0..3 {
+                m[r][c] += v[r] * v[c];
+            }
+        }
+    }
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det.abs() < EPS {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let solve = |rhs: [f64; 3]| -> [f64; 3] {
+        let r0 = rhs[0];
+        let r1 = rhs[1];
+        let r2 = rhs[2];
+        let c0 = inv
+            * (r0 * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (r1 * m[2][2] - m[1][2] * r2)
+                + m[0][2] * (r1 * m[2][1] - m[1][1] * r2));
+        let c1 = inv
+            * (m[0][0] * (r1 * m[2][2] - m[1][2] * r2)
+                - r0 * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * r2 - r1 * m[2][0]));
+        let c2 = inv
+            * (m[0][0] * (m[1][1] * r2 - r1 * m[2][1])
+                - m[0][1] * (m[1][0] * r2 - r1 * m[2][0])
+                + r0 * (m[1][0] * m[2][1] - m[1][1] * m[2][0]));
+        [c0, c1, c2]
+    };
+    let [a, b, c] = solve(rx);
+    let [d, e, f] = solve(ry);
+    Some([a, b, c, d, e, f])
+}
+
 /// Find an affine transform that maps `canonical` polygon (by some cyclic rotation
 /// and optional reflection) to `actual` polygon.  Both must have the same number of
 /// vertices.  Returns the transform and the rotation offset (which canonical vertex
@@ -205,33 +627,49 @@ pub fn fit_affine_to_polygon(
         }
     };
 
-    for offset in 0..n {
-        let dst = [actual[0], actual[1], actual[2]];
+    // Scale-relative vertex tolerance (0.1% of polygon diameter, floor 1e-6) combined
+    // with all-vertex least-squares fitting so polygons with small decimal rounding
+    // across multi-step stamps still match accurately while distinct shapes fail cleanly.
+    let actual_scale = {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &[x, y] in actual {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        (max_x - min_x).max(max_y - min_y).max(1e-9)
+    };
+    let match_tol = (actual_scale * 1e-3).max(1e-6);
 
-        // Direct orientation
-        let src = [
-            canonical[offset % n],
-            canonical[(offset+1) % n],
-            canonical[(offset+2) % n],
-        ];
-        if let Some(t) = fit_affine_3(src, dst) {
-            if canonical.iter().enumerate().all(|(i, &p)| {
-                dist(apply_transform(&t, p), actual[(n + i - offset) % n]) < 1e-6
+    let can_rev: Vec<Point2> = canonical.iter().copied().rev().collect();
+    let mut src_buf: Vec<Point2> = Vec::with_capacity(n);
+
+    for offset in 0..n {
+        // Direct orientation: src_buf[k] = canonical[(offset + k) % n] maps to actual[k]
+        src_buf.clear();
+        for k in 0..n {
+            src_buf.push(canonical[(offset + k) % n]);
+        }
+        if let Some(t) = fit_affine_lsq(&src_buf, actual) {
+            if src_buf.iter().enumerate().all(|(k, &p)| {
+                dist(apply_transform(&t, p), actual[k]) < match_tol
             }) {
                 try_candidate(t, offset, false);
             }
         }
 
-        // Reflected orientation: reverse canonical and try
-        let can_rev: Vec<Point2> = canonical.iter().copied().rev().collect();
-        let src_r = [
-            can_rev[offset % n],
-            can_rev[(offset+1) % n],
-            can_rev[(offset+2) % n],
-        ];
-        if let Some(t) = fit_affine_3(src_r, dst) {
-            if can_rev.iter().enumerate().all(|(i, &p)| {
-                dist(apply_transform(&t, p), actual[(n + i - offset) % n]) < 1e-6
+        // Reflected orientation: can_rev[(offset + k) % n] maps to actual[k]
+        src_buf.clear();
+        for k in 0..n {
+            src_buf.push(can_rev[(offset + k) % n]);
+        }
+        if let Some(t) = fit_affine_lsq(&src_buf, actual) {
+            if src_buf.iter().enumerate().all(|(k, &p)| {
+                dist(apply_transform(&t, p), actual[k]) < match_tol
             }) {
                 let orig_offset = (n - offset) % n;
                 try_candidate(t, orig_offset, true);
@@ -415,5 +853,54 @@ mod tests {
         let can: Vec<Point2> = vec![[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]];
         let actual: Vec<Point2> = vec![[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.5,1.5],[0.0,1.0]];
         assert!(fit_affine_to_polygon(&can, &actual).is_none());
+    }
+
+    #[test]
+    fn test_is_convex_convex_and_concave() {
+        let sq = [[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]];
+        let sq_cw = [[0.0,0.0],[0.0,1.0],[1.0,1.0],[1.0,0.0]];
+        let l_shape = [[0.0,0.0],[2.0,0.0],[2.0,1.0],[1.0,1.0],[1.0,2.0],[0.0,2.0]];
+        let dart = [[0.0,0.0],[1.0,0.4],[0.35,0.0],[1.0,-0.4]];
+        assert!(is_convex(&sq));
+        assert!(is_convex(&sq_cw));
+        assert!(!is_convex(&l_shape));
+        assert!(!is_convex(&dart));
+    }
+
+    #[test]
+    fn test_pole_of_inaccessibility_l_tromino() {
+        // Classic L-tromino: vertex centroid (1,1) sits directly on the reflex corner!
+        let l_shape = [[0.0,0.0],[2.0,0.0],[2.0,1.0],[1.0,1.0],[1.0,2.0],[0.0,2.0]];
+        assert!((signed_distance_to_polygon(centroid(&l_shape), &l_shape)).abs() < 1e-9);
+
+        let (pt, r) = pole_of_inaccessibility(&l_shape);
+        let expected_r = 2.0 - std::f64::consts::SQRT_2; // ≈ 0.585786
+        assert!((r - expected_r).abs() < 1e-3, "r = {r}, expected {expected_r}");
+        assert!((pt[0] - expected_r).abs() < 2e-3, "pt = {pt:?}");
+        assert!((pt[1] - expected_r).abs() < 2e-3, "pt = {pt:?}");
+        assert!(signed_distance_to_polygon(pt, &l_shape) > 0.5);
+    }
+
+    #[test]
+    fn test_interior_point_thin_c_shape() {
+        // Thin C-shape where BOTH vertex centroid and area centroid lie OUTSIDE the polygon.
+        let c_shape = [
+            [0.0, 0.0], [2.0, 0.0], [2.0, 0.1], [0.1, 0.1],
+            [0.1, 1.9], [2.0, 1.9], [2.0, 2.0], [0.0, 2.0],
+        ];
+        assert!(signed_distance_to_polygon(centroid(&c_shape), &c_shape) < 0.0);
+        assert!(signed_distance_to_polygon(area_centroid(&c_shape), &c_shape) < 0.0);
+
+        let ip = interior_point(&c_shape);
+        let d = signed_distance_to_polygon(ip, &c_shape);
+        assert!(d > 0.045, "interior_point {ip:?} should lie strictly inside C-shape (d={d})");
+    }
+
+    #[test]
+    fn test_interior_point_convex_preserves_centroid() {
+        let trap = [[0.0,0.0],[2.0,0.0],[1.5,1.0],[0.5,1.0]];
+        let ip = interior_point(&trap);
+        let c = centroid(&trap);
+        assert!(dist(ip, c) < 1e-12);
     }
 }

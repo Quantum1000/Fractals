@@ -10,7 +10,8 @@
 ///   6. Assigns child indices and names.
 
 use std::collections::HashMap;
-use crate::ast::{File, Item, PartitionDecl, Span, VertexKind};
+use crate::ast::{EdgeCurve, File, Item, PartitionDecl, Span, TileEdgeCurve, VertexKind};
+use crate::warp::{build_canonical_curve_warp, CurveEdge, WarpChain};
 use super::{NormalizeError, ChildInfo, NormalizedPartition, geom};
 use super::geom::Point2;
 
@@ -35,6 +36,15 @@ pub fn compute_partitions(
         .map(|(n, p)| (n.as_str(), p.as_slice()))
         .collect();
 
+    let tile_edge_curves: HashMap<&str, &[crate::ast::Spanned<TileEdgeCurve>]> = file
+        .items
+        .iter()
+        .filter_map(|i| match &i.node {
+            Item::Tile(t) => Some((t.name.0.node.as_str(), t.edge_curves.as_slice())),
+            _ => None,
+        })
+        .collect();
+
     for item in &file.items {
         let part = match &item.node {
             Item::Partition(p) => p,
@@ -55,10 +65,15 @@ pub fn compute_partitions(
                 continue;
             }
         };
+        let parent_curves = tile_edge_curves
+            .get(tile_name.as_str())
+            .copied()
+            .unwrap_or(&[]);
 
         match compute_one_partition(
             part,
             &parent_poly,
+            parent_curves,
             tile_canonicals,
             &key,
             errors,
@@ -76,6 +91,7 @@ pub fn compute_partitions(
 fn compute_one_partition(
     part: &PartitionDecl,
     parent_poly: &[Point2],
+    parent_edge_curves: &[crate::ast::Spanned<TileEdgeCurve>],
     tile_canonicals: &TileCanonicals,
     key: &(String, String),
     errors: &mut Vec<NormalizeError>,
@@ -138,7 +154,18 @@ fn compute_one_partition(
     let mut edges: Vec<(usize, usize)> = Vec::new();
     build_boundary_edges(parent_poly, &verts[boundary_count..], &name_to_idx, part, &mut edges);
 
-    // Cut edges
+    // Cut edges + curved cut lookup
+    let mut directed_curves: HashMap<(usize, usize), CurveEdge> = HashMap::new();
+    // Register any parent tile boundary edge curves (when edge is unsplit)
+    for ec in parent_edge_curves {
+        let ei = ec.node.edge_index.node as usize;
+        if ei < boundary_count && ec.node.curve != EdgeCurve::Line {
+            let ej = (ei + 1) % boundary_count;
+            let ce = edge_curve_to_warp(verts[ei], verts[ej], &ec.node.curve);
+            directed_curves.insert((ei, ej), ce.clone());
+            directed_curves.insert((ej, ei), ce.reversed());
+        }
+    }
     for cut in &part.cuts {
         let from = cut.node.from.0.node.as_str();
         let to   = cut.node.to.0.node.as_str();
@@ -167,6 +194,11 @@ fn compute_one_partition(
             }
         };
         edges.push((fi, ti));
+        if cut.node.curve != EdgeCurve::Line {
+            let ce = edge_curve_to_warp(verts[fi], verts[ti], &cut.node.curve);
+            directed_curves.insert((fi, ti), ce.clone());
+            directed_curves.insert((ti, fi), ce.reversed());
+        }
     }
 
     // ── Step 3: subdivide intersecting cut edges ──────────────────────────────
@@ -318,6 +350,17 @@ fn compute_one_partition(
                 return None;
             }
             Some((tile_type, similarity_transform, anchor_vertex)) => {
+                let (edge_curves, curve_warp) = build_child_curve_warp(
+                    face_indices,
+                    &verts,
+                    &directed_curves,
+                    anchor_vertex,
+                    tile_canonicals
+                        .iter()
+                        .find(|(n, _)| n == &tile_type)
+                        .map(|(_, c)| c.as_slice())
+                        .unwrap_or(&[]),
+                );
                 children.push(ChildInfo {
                     tile_type,
                     polygon,
@@ -325,12 +368,213 @@ fn compute_one_partition(
                     anchor_vertex,
                     index: i as u32,
                     name: index_to_name.get(&(i as u32)).cloned(),
+                    edge_curves,
+                    curve_warp,
                 });
             }
         }
     }
 
     Some(NormalizedPartition { children })
+}
+
+/// Lightweight preview result for interactive partition editing — never
+/// panics and still returns any enclosed faces even when cuts are incomplete
+/// or a face does not yet match a declared tile.
+#[derive(Clone, Debug)]
+pub struct PreviewFace {
+    pub index: u32,
+    pub polygon: Vec<Point2>,
+    pub matched_tile: Option<String>,
+    pub anchor_vertex: Option<usize>,
+    pub similarity_transform: Option<[f64; 6]>,
+    pub name: Option<String>,
+    /// Curved boundary edges for this face (empty when all edges are straight).
+    pub edge_curves: Vec<CurveEdge>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PartitionPreview {
+    pub faces: Vec<PreviewFace>,
+    pub area_complete: bool,
+    pub error: Option<String>,
+}
+
+/// Preview the faces produced by `part` on `parent_poly` against `tile_canonicals`,
+/// tolerating unfinished cuts and unmatched faces for live visual studio feedback.
+pub fn preview_partition(
+    part: &PartitionDecl,
+    parent_poly: &[Point2],
+    tile_canonicals: &[(String, Vec<Point2>)],
+) -> PartitionPreview {
+    if parent_poly.len() < 3 {
+        return PartitionPreview {
+            faces: Vec::new(),
+            area_complete: false,
+            error: Some("parent tile has fewer than 3 vertices".into()),
+        };
+    }
+
+    let mut verts: Vec<Point2> = parent_poly.to_vec();
+    let boundary_count = verts.len();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    for i in 0..boundary_count {
+        name_to_idx.insert(format!("v{i}"), i);
+    }
+
+    let mut warn: Option<String> = None;
+    for pv in &part.vertices {
+        let pos: Point2 = [pv.node.pos.node.x, pv.node.pos.node.y];
+        let vname = pv.node.name.0.node.clone();
+        if name_to_idx.contains_key(&vname) {
+            warn = Some(format!("duplicate or shadowed vertex '{vname}'"));
+            continue;
+        }
+        if pv.node.kind == VertexKind::Edge && find_boundary_edge(pos, parent_poly).is_none() {
+            warn = Some(format!("edge vertex '{vname}' is not on the boundary"));
+        }
+        let idx = verts.len();
+        verts.push(pos);
+        name_to_idx.insert(vname, idx);
+    }
+
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    build_boundary_edges(parent_poly, &verts[boundary_count..], &name_to_idx, part, &mut edges);
+
+    let mut preview_curves: HashMap<(usize, usize), CurveEdge> = HashMap::new();
+    for cut in &part.cuts {
+        if let (Some(&fi), Some(&ti)) = (
+            name_to_idx.get(cut.node.from.0.node.as_str()),
+            name_to_idx.get(cut.node.to.0.node.as_str()),
+        ) {
+            if fi != ti && geom::dist(verts[fi], verts[ti]) > EPS {
+                edges.push((fi, ti));
+                if cut.node.curve != EdgeCurve::Line {
+                    let ce = edge_curve_to_warp(verts[fi], verts[ti], &cut.node.curve);
+                    preview_curves.insert((fi, ti), ce.clone());
+                    preview_curves.insert((ti, fi), ce.reversed());
+                }
+            }
+        }
+    }
+
+    // Deduplicate undirected edges before intersection subdivision to keep DCEL healthy.
+    let mut unique_edges: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
+    for (a, b) in edges {
+        if a == b || geom::dist(verts[a], verts[b]) <= EPS {
+            continue;
+        }
+        let exists = unique_edges.iter().any(|&(u, v)| (u == a && v == b) || (u == b && v == a));
+        if !exists {
+            unique_edges.push((a, b));
+        }
+    }
+
+    let (verts, raw_edges) = subdivide_intersections(verts, unique_edges);
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(raw_edges.len());
+    for (a, b) in raw_edges {
+        if a == b || geom::dist(verts[a], verts[b]) <= EPS {
+            continue;
+        }
+        let exists = edges.iter().any(|&(u, v)| (u == a && v == b) || (u == b && v == a));
+        if !exists {
+            edges.push((a, b));
+        }
+    }
+
+    let faces = enumerate_faces(&verts, &edges);
+    let inner_faces: Vec<Vec<usize>> = faces
+        .into_iter()
+        .filter(|f| {
+            let poly: Vec<Point2> = f.iter().map(|&i| verts[i]).collect();
+            geom::signed_area(&poly) > EPS
+        })
+        .collect();
+
+    let parent_area = geom::area(parent_poly);
+    let child_sum: f64 = inner_faces
+        .iter()
+        .map(|f| geom::area(&f.iter().map(|&i| verts[i]).collect::<Vec<_>>()))
+        .sum();
+    let area_complete = !inner_faces.is_empty() && (child_sum - parent_area).abs() < parent_area * 1e-4;
+
+    let mut index_to_name: HashMap<u32, String> = HashMap::new();
+    let mut index_to_override: HashMap<u32, String> = HashMap::new();
+    for cn in &part.child_names {
+        if let Some(ref nm) = cn.node.name {
+            index_to_name.insert(cn.node.index.node, nm.0.node.clone());
+        }
+        if let Some(ref tr) = cn.node.tile_override {
+            index_to_override.insert(cn.node.index.node, tr.0.node.clone());
+        }
+    }
+
+    let mut sorted_faces: Vec<Vec<usize>> = inner_faces
+        .into_iter()
+        .map(|f| dedup_colinear(&f, &verts))
+        .collect();
+    sorted_faces.sort_by(|a, b| {
+        let ca = geom::centroid(&a.iter().map(|&i| verts[i]).collect::<Vec<_>>());
+        let cb = geom::centroid(&b.iter().map(|&i| verts[i]).collect::<Vec<_>>());
+        ca[0].partial_cmp(&cb[0]).unwrap_or(std::cmp::Ordering::Equal)
+            .then(ca[1].partial_cmp(&cb[1]).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut preview_faces = Vec::with_capacity(sorted_faces.len());
+    for (i, face_indices) in sorted_faces.iter().enumerate() {
+        let polygon: Vec<Point2> = face_indices.iter().map(|&j| verts[j]).collect();
+        let mut matched: Option<(String, [f64; 6], usize)> = None;
+        if let Some(tname) = index_to_override.get(&(i as u32)) {
+            if let Some((_, canonical)) = tile_canonicals.iter().find(|(n, _)| n == tname) {
+                if canonical.len() == polygon.len() {
+                    if let Some((xform, anchor)) = geom::fit_affine_to_polygon(canonical, &polygon) {
+                        matched = Some((tname.clone(), xform, anchor));
+                    }
+                }
+            }
+        } else {
+            for (tname, canonical) in tile_canonicals {
+                if canonical.len() != polygon.len() {
+                    continue;
+                }
+                if let Some((xform, anchor)) = geom::fit_affine_to_polygon(canonical, &polygon) {
+                    matched = Some((tname.clone(), xform, anchor));
+                    break;
+                }
+            }
+        }
+
+        let (matched_tile, similarity_transform, anchor_vertex) = match matched {
+            Some((t, xf, anc)) => (Some(t), Some(xf), Some(anc)),
+            None => (None, None, None),
+        };
+        let face_edge_curves = extract_face_edge_curves(face_indices, &verts, &preview_curves, 0);
+        preview_faces.push(PreviewFace {
+            index: i as u32,
+            polygon,
+            matched_tile,
+            anchor_vertex,
+            similarity_transform,
+            name: index_to_name.get(&(i as u32)).cloned(),
+            edge_curves: face_edge_curves,
+        });
+    }
+
+    let error = warn.or_else(|| {
+        if !area_complete {
+            Some("Incomplete cuts: inner faces do not cover parent tile".into())
+        } else if preview_faces.iter().any(|f| f.matched_tile.is_none()) {
+            Some("Some faces don't match any declared tile type".into())
+        } else {
+            None
+        }
+    });
+
+    PartitionPreview {
+        faces: preview_faces,
+        area_complete,
+        error,
+    }
 }
 
 // ── Boundary edge construction ────────────────────────────────────────────────
@@ -536,6 +780,90 @@ fn enumerate_faces(verts: &[Point2], edges: &[(usize, usize)]) -> Vec<Vec<usize>
     }
 
     faces
+}
+
+// ── Curved edge & boundary-conforming child warp helpers ──────────────────────
+
+pub(crate) fn edge_curve_to_warp(a: Point2, b: Point2, curve: &EdgeCurve) -> CurveEdge {
+    match *curve {
+        EdgeCurve::Line => CurveEdge::Line { a, b },
+        EdgeCurve::Arc { bulge, .. } => {
+            if bulge.abs() < 1e-9 {
+                CurveEdge::Line { a, b }
+            } else {
+                CurveEdge::Arc { a, b, bulge }
+            }
+        }
+        EdgeCurve::Bezier { c1, c2, .. } => CurveEdge::Bezier {
+            a,
+            c1: [c1.x, c1.y],
+            c2: [c2.x, c2.y],
+            b,
+        },
+    }
+}
+
+fn extract_face_edge_curves(
+    face_indices: &[usize],
+    verts: &[Point2],
+    directed_curves: &HashMap<(usize, usize), CurveEdge>,
+    anchor_vertex: usize,
+) -> Vec<CurveEdge> {
+    let m = face_indices.len();
+    if m < 3 || directed_curves.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(m);
+    let mut any_curved = false;
+    for k in 0..m {
+        let i0 = face_indices[(anchor_vertex + k) % m];
+        let i1 = face_indices[(anchor_vertex + k + 1) % m];
+        if let Some(ce) = directed_curves.get(&(i0, i1)) {
+            if !ce.is_straight() {
+                any_curved = true;
+            }
+            out.push(ce.clone());
+        } else {
+            out.push(CurveEdge::Line { a: verts[i0], b: verts[i1] });
+        }
+    }
+    if any_curved { out } else { Vec::new() }
+}
+
+fn build_child_curve_warp(
+    face_indices: &[usize],
+    verts: &[Point2],
+    directed_curves: &HashMap<(usize, usize), CurveEdge>,
+    anchor_vertex: usize,
+    child_canonical: &[Point2],
+) -> (Vec<CurveEdge>, Option<WarpChain>) {
+    let edge_curves = extract_face_edge_curves(face_indices, verts, directed_curves, anchor_vertex);
+    if edge_curves.is_empty() {
+        return (Vec::new(), None);
+    }
+    let m = edge_curves.len();
+    if child_canonical.len() != m {
+        return (edge_curves, None);
+    }
+    let Some(op) = build_canonical_curve_warp(child_canonical, &edge_curves) else {
+        return (edge_curves, None);
+    };
+    let to_unit = match m {
+        4 => geom::fit_affine_3(
+            [child_canonical[0], child_canonical[1], child_canonical[3]],
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        ),
+        3 => geom::fit_affine_3(
+            [child_canonical[0], child_canonical[1], child_canonical[2]],
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        ),
+        _ => None,
+    };
+    let warp = match to_unit {
+        Some(xf) => WarpChain::from_op(op).compose_affine(&xf),
+        None => WarpChain::from_op(op),
+    };
+    (edge_curves, Some(warp))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

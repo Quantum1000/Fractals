@@ -1,21 +1,21 @@
-tile square{
+tile square {
     sides 4
-    canonical (0,0) (1,0) (1,1) (0,1)
+    canonical (0, 0) (1, 0) (1, 1) (0, 1)
 }
 
 tile gold_rect {
     sides 4
-    canonical (0,0) (1.61803398875,0) (1.61803398875,1) (0,1)
+    canonical (0, 0) (1.61803398875, 0) (1.61803398875, 1) (0, 1)
 }
 
 tile cut_tri {
     sides 3
-    canonical (0,0) (1,0) (0,1)
+    canonical (0, 0) (1, 0) (0, 1)
 }
 
 partition gold_rect.gold_split {
-    edge top = (1,0)
-    edge bot = (1,1)
+    edge top = (1, 0)
+    edge bot = (1, 1)
 
     cut top -- bot
     child 0 = sq : square
@@ -45,108 +45,72 @@ partition cut_tri.cut_more {
     child 3 = right_cut : cut_tri
 }
 
-fn divide(range, t) {
-    [step_in(range,t), step_out(range,t)]
-}
-fn step_in(range, t) {
-    [range[0], l_lerp(range, t)]
-}
-fn step_out(range, t) {
-    [l_lerp(range, t), range[1]]
-}
-fn step_center(range, t) {
-    [l_lerp(range, t/2), l_lerp(range, 1-t/2)]
+struct Interval {
+    lo: float = 0.0
+    hi: float = 1.0
+
+    mut fn step_in(t: float(0..1) = 0.5) {
+        hi = lerp(lo, hi, t)
+    }
+
+    mut fn step_out(t: float(0..1) = 0.5) {
+        lo = lerp(lo, hi, t)
+    }
+
+    fn mid() -> float {
+        (lo + hi) * 0.5
+    }
 }
 
-fn l_lerp(range, t) {
-    lerp(range[0], range[1], t)
-}
+# I want the spiral to be gold, fading to white in the center, surrounded by black and dark blue
+# 0.7, 0.5, 0 to 1, 1, 1 (gold to white)
+# 0, 0.2, 0.8 to 0, 0, 0.2 (blue to dark blue)
+# blend between those to get all values
+scheme BilinearPalette {
+    params {
+        out_spiral: color = rgb(0.7, 0.5, 0.0)
+        in_spiral:  color = rgb(1.0, 1.0, 1.0)
+        out_edge:   color = rgb(0.0, 0.2, 0.8)
+        in_edge:    color = rgb(0.0, 0.0, 0.2)
+    }
 
-fn avg(range) {
-    (range[0] + range[1])/2
-}
+    state {
+        spiral: Interval
+        in:     Interval
+        cross:  Interval
+    }
 
-fn color_lerp(c1, c2, t) {
-    [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)]
+    shade {
+        let s = spiral.mid()
+        let t = in.mid()
+        let c = cross.mid()
+        rgba(lerp(lerp(out_spiral, in_spiral, s), lerp(out_edge, in_edge, c), t), 1.0)
+    }
 }
-
-fn compound_lerp(c1, c2, c3, c4, t1, t2){
-    color_lerp(color_lerp(c1, c2, t1), color_lerp(c3, c4, t1), t2)
-}
-
-fn color_f(out_spiral, in_spiral, out_edge, in_edge, spiral, in) {
-    compound_lerp(out_spiral, in_spiral, out_edge, in_edge, avg(spiral), avg(in))
-}
-
 
 pattern {
     root gold_rect
 
-    state {
-        out_spiral = [0.7, 0.5, 0]
-        in_spiral = [1, 1, 1]
-        out_edge = [0, 0.2, 0.8]
-        in_edge = [0, 0, 0.2]
-        depth_color = [0, 0, 0]
-        spiral = [0, 1]
-        in = [0, 1]
-        depth_r = 1
-        backwards = 0
-        p     = perm [0, 1, 2, 3]
+    use BilinearPalette as pal
+
+    shade pal
+
+    rule gold_rect -> gold_rect.gold_split {
+        child sq {pal.cross.step_in(0.9) }
+        child rc { pal.spiral.step_out(0.3); pal.cross.step_out(0.2); alignment = d4.r180 }
     }
 
-    # I want the spiral to be gold, fading to white in the center, surrounded by black and dark blue
-    # 0.7, 0.5, 0 to 1, 1, 1 (gold to white)
-    # 0, 0, 1 to 0, 0, 0 (blue to black)
-    # blend between those to get all values
-
-    color (color_f(out_spiral, in_spiral, out_edge, in_edge, spiral, in)[0]?1, 
-    color_f(out_spiral, in_spiral, out_edge, in_edge, spiral, in)[1]?0, 
-    color_f(out_spiral, in_spiral, out_edge, in_edge, spiral, in)[2]?1, 
-    1)
-
-    rule gold_rect {
-        -> gold_rect.gold_split {
-            child sq {
-                spiral = step_in(spiral, 0.3)
-            }
-            child rc {
-                spiral = step_out(spiral, 0.3)
-                alignment = d4.r180
-            }
-        }
+    rule square -> square.corner_cut {
+        child corner { pal.spiral.step_in(0.3)}
+        child inner { pal.in.step_out(0.3); pal.cross.step_out(0.1); alignment = d3.fv1 }
     }
 
-    rule square {
-        -> square.corner_cut {
-            child corner {
-            }
-            child inner {
-                in = step_out(in, 0.3)
-                alignment = d3.r120
-            }
-        }
-    }
-
-    rule cut_tri {
-        -> cut_tri.cut_more {
-            child corner {
-                in = step_out(in, 0.2)
-                alignment = d3.r120
-            }
-            child inner {
-                backwards = 1
-                in = step_out(in, 0.2)
-                alignment = d3.r120
-            }
-            child left_cut{
-                spiral = step_in(spiral, 0.5)
-                in = step_in(in, 0.9)
-            }
-            child right_cut{
-                spiral = step_out(spiral, 0.5)
-                in = step_in(in, 0.9)
-            }
-        }
+    rule cut_tri -> cut_tri.cut_more {
+        child corner, inner       { pal.in.step_out(0.2); alignment = d3.r120 }
+        child corner              { pal.cross.step_out(0.1)}
+        child inner               { pal.cross.step_in(0.9)}
+        child left_cut, right_cut { pal.in.step_in(0.9) }
+        child left_cut            { pal.spiral.step_in(0.5); pal.cross.step_in(0.9) }
+        child right_cut           { pal.spiral.step_out(0.5); pal.cross.step_out(0.1) }
     }
 }

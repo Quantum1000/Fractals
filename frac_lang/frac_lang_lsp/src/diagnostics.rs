@@ -61,6 +61,20 @@ fn split_normalize_error(e: &NormalizeError) -> Vec<(Span, String)> {
         AmbiguousEmptyList { span, .. } => *span,
         ListElementTypeMismatch { span, .. } => *span,
         Unsupported { span, .. } => *span,
+        DuplicateStruct { span, .. } => *span,
+        DuplicateScheme { span, .. } => *span,
+        DuplicateField { span, .. } => *span,
+        DuplicateMethod { span, .. } => *span,
+        UnknownType { span, .. } => *span,
+        UnknownScheme { span, .. } => *span,
+        UnknownField { span, .. } => *span,
+        UnknownMethod { span, .. } => *span,
+        ImmutableParam { span, .. } => *span,
+        UnknownParam { span, .. } => *span,
+        MissingRequiredArg { span, .. } => *span,
+        MissingShade { span, .. } => *span,
+        CyclicStruct { span, .. } => *span,
+        MutabilityMismatch { span, .. } => *span,
     };
     vec![(span, msg)]
 }

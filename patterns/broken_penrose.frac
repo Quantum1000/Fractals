@@ -1,0 +1,186 @@
+tile pent {
+    sides 5
+    canonical (1.0, 0.0) (0.0, 0.0) (-0.309, -0.9511) (0.5, -1.5388) (1.309, -0.9511)
+}
+
+tile tri {
+    sides 3
+    canonical (0.324887, 0.0) (0.850654, 0.381945) (0.0, 1.0)
+}
+
+tile tri2 {
+    sides 3
+    canonical (0.0, 0.0) (1.0, 0.726453) (0.235665, 0.726529)
+}
+
+partition pent.split {
+    edge s0 = lerp(v2, v3, 1.0 - 1.0 / phi)
+    interior s1 = (0.308999, -0.951046)
+    interior s2 = (0.190937, -0.587835)
+    edge s3 = lerp(v1, v2, 1.0 / phi)
+    edge s4 = lerp(v3, v4, 1.0 - 1.0 / phi)
+    interior s5 = (0.690999, -0.95108)
+    edge s6 = lerp(v2, v3, 1.0 / phi)
+    edge s7 = lerp(v4, v0, 1.0 - 1.0 / phi)
+    interior s8 = (0.809006, -0.587812)
+    edge s9 = lerp(v3, v4, 1.0 / phi)
+    edge s10 = lerp(v0, v1, 1.0 - 1.0 / phi)
+    interior s11 = (0.500015, -0.363262)
+    edge s12 = lerp(v4, v0, 1.0 / phi)
+    edge s13 = lerp(v1, v2, 1.0 - 1.0 / phi)
+    edge s14 = lerp(v0, v1, 1.0 / phi)
+    cut s0 -- s1
+    cut s1 -- s2
+    cut s2 -- s3
+    cut s4 -- s5
+    cut s5 -- s1
+    cut s1 -- s6
+    cut s7 -- s8
+    cut s8 -- s5
+    cut s5 -- s9
+    cut s10 -- s11
+    cut s11 -- s8
+    cut s8 -- s12
+    cut s13 -- s2
+    cut s2 -- s11
+    cut s11 -- s14
+    child 8 : tri
+}
+
+partition tri.split {
+    edge s0 = lerp(v1, v2, 1.0 / phi)
+    edge s1 = lerp(v2, v0, 1.0 - 1.0 / phi)
+    edge s2 = lerp(v2, v0, 0.617896)
+    interior s3 = (0.448791835, 0.381984721)
+    edge s4 = lerp(v1, v2, 1.0 - 1.0 / phi)
+    cut s0 -- s1
+    cut s2 -- s3
+    cut s3 -- s4
+    cut v0 -- s3
+    cut s3 -- v1
+    child 3 : tri2
+}
+
+partition tri2.split {
+    edge s0 = lerp(v2, v0, 1.0 - 1.0 / phi)
+    edge s1 = lerp(v0, v1, 1.0 - 1.0 / phi)
+    edge s2 = lerp(v0, v1, 0.618228)
+    edge s3 = lerp(v1, v2, 0.617828)
+    cut s0 -- s1
+    cut s2 -- s3
+    child 1 : pent
+}
+
+scheme DecayingBlend {
+    params {
+        decay: float(0.0..1.0) = 0.6
+    }
+
+    state {
+        c: color = rgb(0.0, 0.0, 0.0)
+        target: float = 1.0
+        factor: float = 1.0
+    }
+
+    mut fn mix(tint: color) {
+        c = lerp(c, tint, target)
+        target = factor * decay
+        factor = factor * decay
+    }
+
+    mut fn mix_damp(tint: color, rate: float(0.0..1.0) = 0.5) {
+        c = lerp(c, tint, target)
+        target = lerp(target, factor * decay, rate)
+        factor = factor * decay
+    }
+
+    mut fn mix_hold(tint: color) {
+        c = lerp(c, tint, target)
+        factor = factor * decay
+    }
+
+    shade {
+        rgba(c, 1.0)
+    }
+}
+
+pattern {
+    root pent
+
+    use DecayingBlend as blend
+
+    shade blend
+
+    rule pent -> pent.split {
+        child 5 {
+            alignment = d5.r288
+            blend.mix(rgb(1.0, 0.539, 0.0))
+        }
+        child 1 {
+            alignment = d5.r288
+            blend.mix(rgb(0.03, 0.025, 0.019))
+        }
+        child 4 {
+            alignment = d5.identity
+            blend.mix(rgb(0.231, 0.197, 0.087))
+        }
+        child 2 {
+            blend.mix(rgb(0.031, 0.025, 0.02))
+        }
+        child 8 {
+            blend.mix(rgb(0.046, 0.043, 0.037))
+        }
+        child 9 {
+            alignment = d5.r144
+            blend.mix(rgb(0.018, 0.016, 0.016))
+        }
+        child 7 {
+            alignment = d5.r216
+            blend.mix(rgb(0.866, 0.892, 0.906))
+        }
+        child 10 {
+            blend.mix(rgb(1.0, 1.0, 1.0))
+        }
+        child 6 {
+            blend.mix(rgb(1.0, 0.356, 0.0))
+        }
+        child 3 {
+            alignment = d5.r288
+            blend.mix(rgb(0.052, 0.046, 0.04))
+        }
+        child 0 {
+            alignment = d3.identity
+            blend.mix(rgb(0.047, 0.045, 0.035))
+        }
+    }
+
+    rule tri -> tri.split {
+        child 0 {
+            blend.mix(rgb(0.341, 0.199, 0.03))
+        }
+        child 2 {
+            blend.mix(rgb(0.092, 0.135, 0.59))
+        }
+        child 1 {
+            blend.mix(rgb(0.141, 0.486, 0.059))
+        }
+        child 4 {
+            blend.mix(rgb(0.285, 0.146, 0.046))
+        }
+        child 3 {
+            blend.mix(rgb(0.228, 0.032, 0.245))
+        }
+    }
+
+    rule tri2 -> tri2.split {
+        child 0 {
+            blend.mix(rgb(0.073, 0.021, 0.012))
+        }
+        child 1 {
+            blend.mix(rgb(0.09, 0.038, 0.019))
+        }
+        child 2 {
+            blend.mix(rgb(0.176, 0.008, 0.001))
+        }
+    }
+}

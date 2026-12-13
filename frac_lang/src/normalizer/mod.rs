@@ -6,14 +6,23 @@ use std::collections::HashMap;
 use crate::ast::{File, Item, Span, SymmetryGroup};
 
 pub mod geom;
+pub mod geom_eval;
 mod symmetry;
-mod topology;
-mod typecheck;
+pub(crate) mod topology;
+pub mod typecheck;
 mod acyclicity;
 mod group_perm;
+pub mod stages;
 mod canonicalize;
 
 pub use geom::Point2;
+pub use geom_eval::{eval_standalone_scalar, resolve_file_geometry, resolve_file_geometry_preview};
+pub use topology::{preview_partition, PartitionPreview, PreviewFace};
+pub use typecheck::Type;
+pub use stages::{
+    LeafChannel, NormalizedField, NormalizedMethod, NormalizedParam, NormalizedScheme,
+    NormalizedStruct, ParamStage, PatternInterface,
+};
 
 // ── Output types ──────────────────────────────────────────────────────────────
 
@@ -56,6 +65,13 @@ pub struct ChildInfo {
     pub index: u32,
     /// Author-assigned name, if provided via `child N = name`.
     pub name: Option<String>,
+    /// Exact curved boundary edges of this child face in parent canonical space
+    /// (rotated to start at `anchor_vertex`). Empty when all edges are straight.
+    pub edge_curves: Vec<crate::warp::CurveEdge>,
+    /// Optional non-affine boundary-conforming warp (`CoonsQuad` / `CurvedTri`) mapping
+    /// the child tile's canonical domain bijectively onto this curved face.
+    /// `None` when all edges are straight (pure affine fast path).
+    pub curve_warp: Option<crate::warp::WarpChain>,
 }
 
 /// The complete output of a successful normalization pass.
@@ -68,6 +84,12 @@ pub struct NormalizedFile {
     pub partitions: HashMap<(String, String), NormalizedPartition>,
     /// Function names in topological order (callees before callers).
     pub function_order: Vec<String>,
+    /// Derived metadata for declared `struct` types (v2).
+    pub structs: HashMap<String, NormalizedStruct>,
+    /// Derived metadata for declared `scheme` abstractions (v2).
+    pub schemes: HashMap<String, NormalizedScheme>,
+    /// Stage & UI interface analysis for the file's `pattern`, if present (v2).
+    pub pattern_interface: Option<PatternInterface>,
 }
 
 // ── Error type ────────────────────────────────────────────────────────────────
@@ -126,6 +148,21 @@ pub enum NormalizeError {
     /// A construct the parser accepts (per spec) but the normalizer does not
     /// yet implement. See `spec_deviations.md`.
     Unsupported { feature: &'static str, span: Span },
+    // ── v2 struct / scheme errors ───────────────────────────────────────────
+    DuplicateStruct { name: String, span: Span },
+    DuplicateScheme { name: String, span: Span },
+    DuplicateField { owner: String, name: String, span: Span },
+    DuplicateMethod { owner: String, name: String, span: Span },
+    UnknownType { name: String, span: Span },
+    UnknownScheme { name: String, span: Span },
+    UnknownField { ty: String, field: String, span: Span },
+    UnknownMethod { ty: String, method: String, span: Span },
+    ImmutableParam { name: String, span: Span },
+    UnknownParam { owner: String, name: String, span: Span },
+    MissingRequiredArg { func: String, param: String, span: Span },
+    MissingShade { scheme: String, span: Span },
+    CyclicStruct { cycle: Vec<String>, span: Span },
+    MutabilityMismatch { ty: String, method: String, expected_mut: bool, span: Span },
 }
 
 impl std::fmt::Display for NormalizeError {
@@ -188,6 +225,39 @@ impl std::fmt::Display for NormalizeError {
                 write!(f, "list element type mismatch: expected {expected}, found {found}"),
             Self::Unsupported { feature, .. } =>
                 write!(f, "unsupported feature: {feature} (see spec_deviations.md)"),
+            Self::DuplicateStruct { name, .. } =>
+                write!(f, "duplicate struct '{name}'"),
+            Self::DuplicateScheme { name, .. } =>
+                write!(f, "duplicate scheme '{name}'"),
+            Self::DuplicateField { owner, name, .. } =>
+                write!(f, "'{owner}': duplicate field/param '{name}'"),
+            Self::DuplicateMethod { owner, name, .. } =>
+                write!(f, "'{owner}': duplicate method '{name}'"),
+            Self::UnknownType { name, .. } =>
+                write!(f, "unknown type '{name}'"),
+            Self::UnknownScheme { name, .. } =>
+                write!(f, "unknown scheme '{name}'"),
+            Self::UnknownField { ty, field, .. } =>
+                write!(f, "type '{ty}' has no field '{field}'"),
+            Self::UnknownMethod { ty, method, .. } =>
+                write!(f, "type '{ty}' has no method '{method}'"),
+            Self::ImmutableParam { name, .. } =>
+                write!(f, "cannot assign to immutable param '{name}'"),
+            Self::UnknownParam { owner, name, .. } =>
+                write!(f, "'{owner}' has no parameter named '{name}'"),
+            Self::MissingRequiredArg { func, param, .. } =>
+                write!(f, "call to '{func}' missing required argument '{param}'"),
+            Self::MissingShade { scheme, .. } =>
+                write!(f, "scheme '{scheme}' does not define a `shade` block"),
+            Self::CyclicStruct { cycle, .. } =>
+                write!(f, "cyclic struct definition: {:?}", cycle),
+            Self::MutabilityMismatch { ty, method, expected_mut, .. } => {
+                if *expected_mut {
+                    write!(f, "'{ty}.{method}' is a pure `fn` and cannot be called as a mutating statement")
+                } else {
+                    write!(f, "'{ty}.{method}' is a `mut fn` and cannot be called inside an expression")
+                }
+            }
         }
     }
 }
@@ -199,13 +269,17 @@ impl std::fmt::Display for NormalizeError {
 /// On success returns a `NormalizedFile` with all derived data.
 /// On failure returns all errors encountered (the normalizer continues through
 /// errors where possible to report as many issues as it can in one pass).
-pub fn normalize(file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
+pub fn normalize(mut file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
     let mut errors: Vec<NormalizeError> = Vec::new();
 
     check_unsupported(&file, &mut errors);
 
     // Check for duplicate tile / partition names.
     check_duplicates(&file, &mut errors);
+
+    // Step 1.5: evaluate symbolic / parametric geometry expressions in declaration order
+    // (including cross-partition parent / child / sibling references).
+    geom_eval::resolve_file_geometry(&mut file, &mut errors);
 
     // Step 2: infer / validate symmetries.
     let tile_symmetries = symmetry::infer_symmetries(&file, &mut errors);
@@ -237,14 +311,15 @@ pub fn normalize(file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
         &mut errors,
     );
 
-    // Step 6: function acyclicity.
+    // Step 6: function & struct acyclicity.
     let function_order = acyclicity::check_acyclicity(&file, &mut errors);
+    acyclicity::check_struct_acyclicity(&file, &mut errors);
 
     // Step 7: group ↔ perm mappings. Computed before type-checking so
     // alignment literals can be checked against each child tile's table.
     let tile_gp = group_perm::compute(&file, &tile_symmetries, &mut errors);
 
-    // Step 5: type-check expressions.
+    // Step 5: type-check expressions, structs, schemes, and pattern rules.
     typecheck::check(&file, &partitions, &tile_gp, &mut errors);
 
     // Step 8: canonicalize (sort items, round coords, reformat).
@@ -253,6 +328,9 @@ pub fn normalize(file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
     if !errors.is_empty() {
         return Err(errors);
     }
+
+    // Step 9 (v2): build struct/scheme metadata and GPU/UI stage analysis.
+    let (structs, schemes, pattern_interface) = stages::analyze(&canonical_file);
 
     // Assemble NormalizedFile.
     let mut tiles = HashMap::new();
@@ -270,6 +348,9 @@ pub fn normalize(file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
         tiles,
         partitions,
         function_order,
+        structs,
+        schemes,
+        pattern_interface,
     })
 }
 
@@ -278,6 +359,8 @@ pub fn normalize(file: File) -> Result<NormalizedFile, Vec<NormalizeError>> {
 fn check_duplicates(file: &File, errors: &mut Vec<NormalizeError>) {
     let mut seen_tiles: HashMap<String, Span> = HashMap::new();
     let mut seen_parts: HashMap<(String, String), Span> = HashMap::new();
+    let mut seen_structs: HashMap<String, Span> = HashMap::new();
+    let mut seen_schemes: HashMap<String, Span> = HashMap::new();
     let mut seen_fns: HashMap<String, Span> = HashMap::new();
     let mut seen_patterns: u32 = 0;
 
@@ -303,6 +386,61 @@ fn check_duplicates(file: &File, errors: &mut Vec<NormalizeError>) {
                 // §5.2: duplicate edge/interior/child names within a partition
                 check_partition_duplicates(p, errors);
             }
+            Item::Struct(s) => {
+                let name = s.name.0.node.clone();
+                let span = s.name.0.span;
+                if seen_structs.insert(name.clone(), span).is_some() {
+                    errors.push(NormalizeError::DuplicateStruct { name: name.clone(), span });
+                }
+                let mut seen_fields: HashMap<String, Span> = HashMap::new();
+                for f in &s.fields {
+                    let fname = f.node.name.0.node.clone();
+                    let fspan = f.node.name.0.span;
+                    if seen_fields.insert(fname.clone(), fspan).is_some() {
+                        errors.push(NormalizeError::DuplicateField {
+                            owner: name.clone(),
+                            name: fname,
+                            span: fspan,
+                        });
+                    }
+                }
+                check_method_duplicates(&name, &s.methods, errors);
+            }
+            Item::Scheme(s) => {
+                let name = s.name.0.node.clone();
+                let span = s.name.0.span;
+                if seen_schemes.insert(name.clone(), span).is_some() {
+                    errors.push(NormalizeError::DuplicateScheme { name: name.clone(), span });
+                }
+                let mut seen_members: HashMap<String, Span> = HashMap::new();
+                if let Some(params) = &s.params {
+                    for pm in &params.node.params {
+                        let pname = pm.node.name.0.node.clone();
+                        let pspan = pm.node.name.0.span;
+                        if seen_members.insert(pname.clone(), pspan).is_some() {
+                            errors.push(NormalizeError::DuplicateField {
+                                owner: name.clone(),
+                                name: pname,
+                                span: pspan,
+                            });
+                        }
+                    }
+                }
+                if let Some(state) = &s.state {
+                    for sv in &state.node.vars {
+                        let vname = sv.node.name.0.node.clone();
+                        let vspan = sv.node.name.0.span;
+                        if seen_members.insert(vname.clone(), vspan).is_some() {
+                            errors.push(NormalizeError::DuplicateField {
+                                owner: name.clone(),
+                                name: vname,
+                                span: vspan,
+                            });
+                        }
+                    }
+                }
+                check_method_duplicates(&name, &s.methods, errors);
+            }
             Item::Function(f) => {
                 let name = f.name.0.node.clone();
                 let span = f.name.0.span;
@@ -312,8 +450,8 @@ fn check_duplicates(file: &File, errors: &mut Vec<NormalizeError>) {
                 // §5.2: duplicate parameter names within a function
                 let mut seen_params: HashMap<String, Span> = HashMap::new();
                 for param in &f.params {
-                    let pname = param.0.node.clone();
-                    let pspan = param.0.span;
+                    let pname = param.node.name.0.node.clone();
+                    let pspan = param.node.name.0.span;
                     if seen_params.insert(pname.clone(), pspan).is_some() {
                         errors.push(NormalizeError::DuplicateParameter {
                             func: f.name.0.node.clone(),
@@ -326,11 +464,26 @@ fn check_duplicates(file: &File, errors: &mut Vec<NormalizeError>) {
             Item::Pattern(pat) => {
                 seen_patterns += 1;
                 if seen_patterns > 1 {
-                    // DuplicatePattern is not a separate error variant yet; use a parse error
-                    // approach — leave for a future addition.
+                    // DuplicatePattern is not a separate error variant yet.
                 }
-                // §5.2: duplicate state variable names
+                // §5.2: duplicate state/param/use alias names in pattern scope
                 let mut seen_vars: HashMap<String, Span> = HashMap::new();
+                if let Some(params) = &pat.params {
+                    for pm in &params.node.params {
+                        let pname = pm.node.name.0.node.clone();
+                        let pspan = pm.node.name.0.span;
+                        if seen_vars.insert(pname.clone(), pspan).is_some() {
+                            errors.push(NormalizeError::DuplicateState { name: pname, span: pspan });
+                        }
+                    }
+                }
+                for u in &pat.uses {
+                    let aname = u.node.alias.0.node.clone();
+                    let aspan = u.node.alias.0.span;
+                    if seen_vars.insert(aname.clone(), aspan).is_some() {
+                        errors.push(NormalizeError::DuplicateState { name: aname, span: aspan });
+                    }
+                }
                 for sv in &pat.state.node.vars {
                     let vname = sv.node.name.0.node.clone();
                     let vspan = sv.node.name.0.span;
@@ -415,6 +568,37 @@ fn check_unsupported(file: &File, errors: &mut Vec<NormalizeError>) {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn check_method_duplicates(
+    owner: &str,
+    methods: &[crate::ast::Spanned<crate::ast::MethodDecl>],
+    errors: &mut Vec<NormalizeError>,
+) {
+    let mut seen_methods: HashMap<String, Span> = HashMap::new();
+    for m in methods {
+        let mname = m.node.name.0.node.clone();
+        let mspan = m.node.name.0.span;
+        if seen_methods.insert(mname.clone(), mspan).is_some() {
+            errors.push(NormalizeError::DuplicateMethod {
+                owner: owner.to_string(),
+                name: mname.clone(),
+                span: mspan,
+            });
+        }
+        let mut seen_params: HashMap<String, Span> = HashMap::new();
+        for param in &m.node.params {
+            let pname = param.node.name.0.node.clone();
+            let pspan = param.node.name.0.span;
+            if seen_params.insert(pname.clone(), pspan).is_some() {
+                errors.push(NormalizeError::DuplicateParameter {
+                    func: format!("{owner}.{mname}"),
+                    name: pname,
+                    span: pspan,
+                });
+            }
         }
     }
 }

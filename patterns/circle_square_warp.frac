@@ -1,0 +1,96 @@
+# 3/4-Circle + 1/4-Square Continuous Perimeter-Parallel Warp
+# Constant-u rings run parallel to the circular perimeter across Quadrants II, III, IV,
+# enter Quadrant I parallel to the square's edges, and meet at exact 90-degree corners.
+# Drag `roundness` to smoothly morph the interior core, or `twist` to spiral the foliation!
+
+tile sq {
+    sides 4
+    canonical (0.0, 0.0) (1.0, 0.0) (1.0, 1.0) (0.0, 1.0)
+}
+
+partition sq.grid {
+    edge bot = lerp(v0, v1, 0.5)
+    edge right = lerp(v1, v2, 0.5)
+    edge top = lerp(v2, v3, 0.5)
+    edge left = lerp(v3, v0, 0.5)
+    interior mid = (0.5, 0.5)
+    cut bot -- mid
+    cut mid -- top
+    cut left -- mid
+    cut mid -- right
+    child 0 = bl : sq
+    child 1 = br : sq
+    child 2 = tl : sq
+    child 3 = tr : sq
+}
+
+struct Axis {
+    lo: float = 0.0
+    hi: float = 1.0
+
+    fn mid() -> float { (lo + hi) * 0.5 }
+
+    mut fn low() { hi = (lo + hi) * 0.5 }
+    mut fn high() { lo = (lo + hi) * 0.5 }
+}
+
+scheme FoliationPalette {
+    params {
+        ring_a: color = rgb(0.96, 0.68, 0.24)
+        ring_b: color = rgb(0.10, 0.58, 0.86)
+        core:   color = rgb(0.08, 0.11, 0.24)
+        rim:    color = rgb(0.95, 0.94, 0.88)
+    }
+
+    state {
+        u: Axis
+        v: Axis
+        parity: float = 0.0
+    }
+
+    mut fn flip() {
+        parity = 1.0 - parity
+    }
+
+    shade {
+        let band = lerp(ring_a, ring_b, parity)
+        let rad = lerp(core, rim, u.mid())
+        let c = lerp(band, rad, 0.35 + 0.25 * sin(v.mid() * 6.2831853))
+        rgba(c, 1.0)
+    }
+}
+
+pattern {
+    root sq
+    warp circle_square(radius = 1.0, roundness = roundness, twist = twist)
+
+    params {
+        roundness: float(0.0..1.0) = 0.0
+        twist: float(-3.14..3.14) = 0.0
+    }
+
+    use FoliationPalette as pal
+
+    shade pal
+
+    rule sq -> sq.grid {
+        child bl {
+            pal.u.low()
+            pal.v.low()
+        }
+        child br {
+            pal.u.high()
+            pal.v.low()
+            pal.flip()
+        }
+        child tl {
+            pal.u.low()
+            pal.v.high()
+            pal.flip()
+        }
+        child tr {
+            pal.u.high()
+            pal.v.high()
+        }
+    }
+}

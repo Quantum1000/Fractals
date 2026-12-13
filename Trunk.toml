@@ -1,0 +1,10 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[watch]
+ignore = ["target", "dist", "generations"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080

@@ -6,12 +6,14 @@ A practical guide
 
 ## File Structure
 
-A `.frac` file contains four kinds of declarations, written in any order (the normalizer sorts them canonically on save):
+A `.frac` file contains six kinds of declarations, written in any order (the normalizer sorts them canonically on save):
 
 1. **`tile`** — declare a tile shape with its canonical polygon
 2. **`partition`** — declare how a tile is cut into children
-3. **`fn`** — optional pure helper functions
-4. **`pattern`** — the root block: state, color, and rules
+3. **`struct`** — declare a pure value type with fields and methods (e.g. `Interval`)
+4. **`scheme`** — declare a reusable state & shading abstraction (`params`, `state`, `on_split`, methods, `shade`)
+5. **`fn`** — optional pure helper functions
+6. **`pattern`** — the root block: `params`, `use`, `state`, `shade`/`color`, and `rule`s
 
 ---
 
@@ -84,58 +86,130 @@ If omitted, children are referenced by number in rules.
 
 ---
 
+---
+
+## Structs (`struct`)
+
+A `struct` defines a reusable copy-by-value data type with fields, defaults, pure methods (`fn`), and mutating methods (`mut fn`):
+
+```frac
+struct Interval {
+    lo: float = 0.0
+    hi: float = 1.0
+
+    mut fn step_in(t: float(0..1) = 0.5) {
+        hi = lerp(lo, hi, t)
+    }
+
+    mut fn step_out(t: float(0..1) = 0.5) {
+        lo = lerp(lo, hi, t)
+    }
+
+    fn mid() -> float {
+        (lo + hi) * 0.5
+    }
+}
+```
+
+- Declaring `spiral: Interval` in a `state` block default-constructs it from its field defaults.
+- Struct literals override specific fields: `Interval { hi = 0.5 }`.
+- `mut fn` methods can only be called as statements; pure `fn` methods can only be called inside expressions.
+
+---
+
+## Schemes (`scheme`)
+
+A `scheme` packages a reusable coloring or state abstraction so patterns can bind tiles to it directly instead of duplicating state-update math:
+
+```frac
+scheme BilinearPalette {
+    params {
+        out_spiral: color = rgb(0.7, 0.5, 0.0)
+        in_spiral:  color = rgb(1.0, 1.0, 1.0)
+        out_edge:   color = rgb(0.0, 0.2, 0.8)
+        in_edge:    color = rgb(0.0, 0.0, 0.2)
+    }
+
+    state {
+        spiral: Interval
+        in:     Interval
+    }
+
+    # Optional: runs automatically at the start of every split
+    # on_split { ... }
+
+    shade {
+        let s = spiral.mid()
+        let t = in.mid()
+        rgba(lerp(lerp(out_spiral, in_spiral, s), lerp(out_edge, in_edge, s), t), 1.0)
+    }
+}
+```
+
+- **`params`** are immutable pattern-wide uniforms (with optional slider bounds like `float(0..1)` or `color`). Params read only inside `shade` are GPU-only uniforms.
+- **`state`** is per-tile state inherited down the tree.
+- **`on_split`** *(optional)* runs automatically on every substitution before tile-level statements and `child` blocks.
+- **`shade`** returns a non-nullable `color` (or `vec4`).
+
+---
+
 ## Pattern Block
 
 ```frac
 pattern {
-    root quad
+    root gold_rect
 
-    state { ... }
+    params { ... }                  # optional pattern-level uniforms
+    use BilinearPalette as pal {    # instantiate a scheme (with optional param overrides)
+        out_spiral = rgb(0.7, 0.5, 0.0)
+    }
+    state { ... }                   # optional local per-tile state
 
-    color (r, g, b, 1)
+    shade pal                       # or `shade { ... }` or legacy `color (r, g, b, 1)`
 
-    rule quad { ... }
-    rule tri  { ... }
+    rule gold_rect -> gold_rect.gold_split { ... }
 }
 ```
 
 - `root` names the tile type of the root tile.
+- `state` may be omitted when all state lives in `use`d schemes.
 - There is one `rule` per tile type that can appear in the substitution tree.
 
 ---
 
-## State
+## State & Params
 
 ```frac
+params {
+    decay: float(0..1) = 0.6        # immutable uniform
+}
+
 state {
-    r      = 0.0    # has an initial value at the root
-    g      = 0.0
-    b      = 0.0
-    w      = 1.0
-    target = 1.0
-    factor = 1.0
-    decay  = 0.6
-    foo             # no value → root tile starts with `none`
+    r      = 0.0                    # inferred float, non-nullable
+    u:       Interval               # default-constructed struct
+    flag:    bool = false
+    foo                             # no value → root tile starts with `none`
 }
 ```
 
-- Every variable is `Option<T>` (float, group element, or perm).
-- Variables with `= value` are initialised at the root; others start as `none`.
-- **Children inherit all variables automatically.** You only need to write updates for variables you want to change.
-- Use `x ? default` (null-coalescing) anywhere a variable might be `none`. The color expression must never produce `none` — the normalizer rejects it.
+- Variables with an initializer (or a `struct` type) are non-nullable; uninitialized variables or types with `?` (`float?`) are `Option<T>`.
+- **Children inherit all state (including scheme instances) by value.** You only write updates or `mut fn` calls for what changes.
+- Use `x ? default` (null-coalescing) anywhere a variable might be `none`. The `shade` / `color` output must never be nullable.
 
 ---
 
-## Color Expression
+## Shade & Color
+
+Three ways to produce leaf RGBA colors:
 
 ```frac
-color (r, g, b, 1)
+shade pal                           # delegate to a `use`d scheme's `shade`
+shade {                             # inline block returning `color` or `vec4`
+    let d = length(local - vec2(0.5, 0.5))
+    rgba(d, local.x, local.y, 1.0)
+}
+color (r, g, b, 1)                  # legacy v1 4-component scalar form
 ```
-
-- Four components: R, G, B, A.
-- Can use any expression, including literals and state variables.
-- The alpha component can be a literal `1` rather than a state variable.
-- If a component is potentially `none`, use null-coalescing: `r ? 0`.
 
 ---
 
@@ -144,21 +218,24 @@ color (r, g, b, 1)
 A rule fires when the renderer visits a tile of the given type:
 
 ```frac
-rule quad {
-    -> quad.quad_split {
-        # tile-level updates (inherited by all children)
-        factor = factor * 0.9
-
-        # per-child state injection
-        child 0 {
-            r = lerp(target, r, 0.0)
-        }
-        child 1 {
-            r = lerp(target, r, 0.5)
-        }
-    }
+rule cut_tri -> cut_tri.cut_more {
+    child corner, inner       { pal.in.step_out(0.2); alignment = d3.r120 }
+    child left_cut, right_cut { pal.in.step_in(0.9) }
+    child left_cut            { pal.spiral.step_in(0.5) }
+    child right_cut           { pal.spiral.step_out(0.5) }
 }
 ```
+
+### Child selectors
+
+| Form | Meaning |
+|---|---|
+| `child name` / `child 0` | Single child |
+| `child a, b, 2` | Arbitrary subset of children |
+| `child *` | All children in the partition |
+| `child !c` / `child !a, b` | Every child except the listed ones |
+
+When multiple `child` blocks match the same child, **all matching blocks run sequentially in source order**. Statements inside `child` blocks and substitution blocks support `let` bindings, assignments (`r = ...`, `pal.u.lo = ...`), `mut fn` calls (with optional named args like `rate = 0.1`), statement-level `if/else`, and optional `;` separators.
 
 ### Rule branches
 
@@ -167,14 +244,17 @@ rule quad {
     if depth < 4 {
         -> quad.quad_split { ... }
     } else {
-        -> quad.quad_split { decay = decay * 0.5 }
+        -> quad.quad_split { ... }
     }
 }
 ```
 
 ### Update ordering
 
-State updates are **sequential within each block**. This matters when a later update references a variable that was already changed earlier in the same block. In particular, if you want `target` to be computed using the *old* `factor`, write `target = ...` before `factor = ...`.
+On every split:
+1. Active schemes' `on_split` blocks run (in `use` declaration order).
+2. Tile-level statements in the substitution block run sequentially.
+3. For each child, all matching `child` blocks run sequentially in source order.
 
 ### Child injection is pre-permutation
 
@@ -186,27 +266,33 @@ State updates are **sequential within each block**. This matters when a later up
 
 | Form | Meaning |
 |---|---|
-| `1`, `0.5` | float literal |
-| `none` | null literal |
-| `r`, `target` | read a state variable |
-| `a + b`, `a - b`, `a * b`, `a / b`, `-a` | arithmetic |
-| `lerp(a, b, t)` | `a + (b-a)*t` — linear interpolation |
-| `clamp(x, lo, hi)` | clamp |
-| `sin(x)`, `cos(x)`, `exp(x)`, `sqrt(x)`, `abs(x)`, `log(x)` | math |
+| `1`, `0.5`, `true`, `false`, `none` | scalar, bool, and null literals |
+| `vec2(x, y)`, `vec3(x, y, z)`, `vec4(x, y, z, w)` | fixed-width vector constructors |
+| `rgb(r, g, b)`, `rgba(r, g, b, a)`, `rgba(c, a)` | RGBA `color` constructors |
+| `Interval { hi = 0.5 }` | struct literal (omitted fields use defaults) |
+| `v.x/.y/.z/.w`, `c.r/.g/.b/.a`, `r.lo/.hi`, `s.field` | component & field access |
+| `s.method(a, t = 0.5)` | pure method call (positional or named args) |
+| `let x = expr` | local immutable binding in `fn`, `shade`, or statement blocks |
+| `a + b`, `a - b`, `a * b`, `a / b`, `-a` | scalar, componentwise vector/color, and scalar-broadcast math |
+| `lerp(a, b, t)`, `clamp(x, lo, hi)` | scalar, vector, or color interpolation / clamping |
+| `sin`, `cos`, `exp`, `sqrt`, `abs`, `log` | math (scalar or componentwise vector) |
+| `length(v)`, `dot(a, b)`, `min(a, b)`, `max(a, b)`, `smoothstep(e0, e1, x)` | vector & curve helpers |
 | `x ? default` | null-coalescing |
 | `if c { e } else { e }` | conditional |
 | `<`, `>`, `<=`, `>=`, `==`, `!=`, `&&`, `\|\|`, `!` | comparison / logic |
 | `compose(a, b)`, `inverse(a)` | group / perm operations |
+| `[a, b]`, `x[i]`, `len(x)`, `concat(a, b)`, `append(x, e)` | list operations |
 
 ### Geometric read-only variables (available in any expression)
 
 | Name | Type | Description |
 |---|---|---|
-| `pos.x`, `pos.y` | float | centroid of current tile |
-| `scale` | float | similarity scale from root |
-| `orientation` | float | degrees, first basis vector direction |
-| `depth` | float | recursion depth |
-| `random` | float | deterministic per-tile random value |
+| `pos.x`, `pos.y` | `float` | centroid of current tile |
+| `local` (`local.x`, `local.y`) | `vec2` | tile-local canonical coordinates (usable in `shade`) |
+| `scale` | `float` | similarity scale from root |
+| `orientation` | `float` | degrees, first basis vector direction |
+| `depth` | `float` | recursion depth |
+| `random` | `float` | deterministic per-tile random value |
 
 ### Additional read-only variables (inside child blocks only)
 

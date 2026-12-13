@@ -38,6 +38,8 @@ impl<T> Spanned<T> {
 #[derive(Clone, Debug)] pub struct FuncRef(pub Spanned<String>);
 /// An author-assigned child name — `top_left` in `child 0 = top_left`
 #[derive(Clone, Debug)] pub struct ChildNameRef(pub Spanned<String>);
+/// A struct or scheme type name — `Interval` in `struct Interval` or `u: Interval`
+#[derive(Clone, Debug)] pub struct TypeRef(pub Spanned<String>);
 
 // ---------------------------------------------------------------------------
 // Top-level file
@@ -53,6 +55,8 @@ pub struct File {
 pub enum Item {
     Tile(TileDecl),
     Partition(PartitionDecl),
+    Struct(StructDecl),
+    Scheme(SchemeDecl),
     Function(FunctionDecl),
     Pattern(PatternDecl),
 }
@@ -66,8 +70,48 @@ pub struct TileDecl {
     pub name: TileRef,
     pub sides: Spanned<u32>,
     pub canonical: Vec<Spanned<Point>>,
+    /// Optional symbolic geometry expression for each canonical vertex (parallel to `canonical`).
+    /// Empty or `None` entry means plain numeric `(x, y)` literal.
+    pub canonical_exprs: Vec<Option<GeomPoint>>,
+    /// Optional curved boundary edge overrides (`edge <i> arc <bulge>` / `bezier <c1> <c2>`).
+    pub edge_curves: Vec<Spanned<TileEdgeCurve>>,
+    /// Optional intrinsic warp attached to this tile type (`warp <kind>(...)`).
+    pub warp: Option<Spanned<WarpCall>>,
     /// If absent at parse time, the normalizer fills it in.
     pub symmetry: Option<Spanned<SymmetryGroup>>,
+}
+
+/// Optional curvature modifier on a canonical tile boundary edge or partition cut.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EdgeCurve {
+    Line,
+    /// Circular arc with DXF-style `bulge = tan(sweep_angle / 4)` (optionally symbolic).
+    Arc {
+        bulge: f64,
+        bulge_expr: Option<GeomScalar>,
+    },
+    /// Cubic Bézier curve with two control points `c1, c2` (optionally symbolic).
+    Bezier {
+        c1: Point,
+        c2: Point,
+        c1_expr: Option<GeomPoint>,
+        c2_expr: Option<GeomPoint>,
+    },
+}
+
+/// `edge <index> arc <bulge>` or `edge <index> bezier <c1> <c2>` inside `tile { ... }`.
+#[derive(Clone, Debug)]
+pub struct TileEdgeCurve {
+    pub edge_index: Spanned<u32>,
+    pub curve: EdgeCurve,
+}
+
+/// `warp <kind>(<args...>)` — composable smooth/conformal 2D warp attached to
+/// a `pattern`, `tile`, or `rule` `child` block.
+#[derive(Clone, Debug)]
+pub struct WarpCall {
+    pub kind: Spanned<String>,
+    pub args: Vec<Spanned<CallArg>>,
 }
 
 /// A symmetry group: trivial, cyclic (Cn), or dihedral (Dn).
@@ -90,6 +134,9 @@ pub struct PartitionDecl {
     pub tile_is_class: bool,
     pub name: PartitionRef,
     pub vertices: Vec<Spanned<PartitionVertex>>,
+    /// Construction/guide lines (`guide a -- b`) that aid ruler-and-compass
+    /// constructions without splitting polygon faces.
+    pub guides: Vec<Spanned<Cut>>,
     pub cuts: Vec<Spanned<Cut>>,
     /// Optional author-assigned names for normalizer-assigned child indices.
     pub child_names: Vec<Spanned<ChildName>>,
@@ -100,6 +147,9 @@ pub struct PartitionVertex {
     pub kind: VertexKind,
     pub name: VertexRef,
     pub pos: Spanned<Point>,
+    /// Optional symbolic/parametric construction expression evaluated in declaration order.
+    /// When `Some`, `pos` holds the evaluated coordinates and `print_file` preserves `expr`.
+    pub expr: Option<GeomPoint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,13 +158,16 @@ pub enum VertexKind {
     Edge,
     /// Strictly interior.
     Interior,
+    /// Auxiliary ruler-and-compass construction point (not required to lie on boundary or form cuts).
+    Aux,
 }
 
-/// A cut connecting two named vertices.
+/// A cut connecting two named vertices (straight line, circular arc, or cubic Bézier).
 #[derive(Clone, Debug)]
 pub struct Cut {
     pub from: VertexRef,
     pub to: VertexRef,
+    pub curve: EdgeCurve,
 }
 
 #[derive(Clone, Debug)]
@@ -127,13 +180,154 @@ pub struct ChildName {
 }
 
 // ---------------------------------------------------------------------------
+// Type annotations (v2)
+// ---------------------------------------------------------------------------
+
+/// A surface type annotation, e.g. `float(0..1)`, `color`, `vec2`, `Interval`, `float?`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeExprKind {
+    /// `float` or `float(min..max)` (optional UI slider bounds).
+    Float { range: Option<(f64, f64)> },
+    Bool,
+    Vec2,
+    Vec3,
+    Vec4,
+    Color,
+    Perm,
+    GroupElem(Option<SymmetryGroup>),
+    TileRef,
+    List(Box<TypeExpr>),
+    /// User-defined `struct` or `scheme` name.
+    Named(String),
+}
+
+// ---------------------------------------------------------------------------
+// Struct & Scheme declarations (v2)
+// ---------------------------------------------------------------------------
+
+/// A field or parameter declaration: `name [: Type] [= default_expr]`.
+#[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub name: VarRef,
+    pub ty: Option<Spanned<TypeExpr>>,
+    pub default: Option<Spanned<Expr>>,
+}
+
+/// `params { ... }` block on a `scheme` or `pattern`.
+#[derive(Clone, Debug)]
+pub struct ParamsBlock {
+    pub params: Vec<Spanned<FieldDecl>>,
+}
+
+/// A method inside a `struct` or `scheme`: `[mut] fn name(params...) [-> RetTy] { body }`.
+#[derive(Clone, Debug)]
+pub struct MethodDecl {
+    pub is_mut: bool,
+    pub name: FuncRef,
+    pub params: Vec<Spanned<FieldDecl>>,
+    pub return_ty: Option<Spanned<TypeExpr>>,
+    pub body: MethodBody,
+}
+
+#[derive(Clone, Debug)]
+pub enum MethodBody {
+    /// Pure `fn`: evaluates to an expression (may contain `let` bindings).
+    Expr(Spanned<Expr>),
+    /// Mutating `mut fn`: executes a sequence of statements.
+    Stmts(Vec<Spanned<Stmt>>),
+}
+
+/// `struct Name { fields... methods... }` — pure value type with methods.
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: TypeRef,
+    pub fields: Vec<Spanned<FieldDecl>>,
+    pub methods: Vec<Spanned<MethodDecl>>,
+}
+
+/// `scheme Name { params? state? on_split? methods... shade? }` — reusable
+/// pipeline abstraction (GPU uniforms + per-tile state + mutations + shade).
+#[derive(Clone, Debug)]
+pub struct SchemeDecl {
+    pub name: TypeRef,
+    pub params: Option<Spanned<ParamsBlock>>,
+    pub state: Option<Spanned<StateBlock>>,
+    pub on_split: Option<Spanned<Vec<Spanned<Stmt>>>>,
+    pub methods: Vec<Spanned<MethodDecl>>,
+    pub shade: Option<Spanned<Expr>>,
+}
+
+/// `use SchemeName [as alias] [{ param = expr ... }]` inside a `pattern`.
+#[derive(Clone, Debug)]
+pub struct SchemeUse {
+    pub scheme: TypeRef,
+    pub alias: VarRef,
+    pub param_overrides: Vec<Spanned<StateUpdate>>,
+}
+
+// ---------------------------------------------------------------------------
+// Statements & LValues (v2)
+// ---------------------------------------------------------------------------
+
+/// Dot-separated assignable path: `r`, `pal.depth_r`, `pal.u.lo`.
+#[derive(Clone, Debug)]
+pub struct LValue {
+    pub base: VarRef,
+    pub fields: Vec<Spanned<String>>,
+}
+
+/// A single `let name = value` binding.
+#[derive(Clone, Debug)]
+pub struct LetBinding {
+    pub name: VarRef,
+    pub value: Spanned<Expr>,
+}
+
+/// A positional or named call argument: `expr` or `name = expr`.
+#[derive(Clone, Debug)]
+pub struct CallArg {
+    pub name: Option<VarRef>,
+    pub value: Spanned<Expr>,
+}
+
+/// Imperative statements allowed in `mut fn`, `on_split`, substitution blocks,
+/// and `child` blocks.
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let(LetBinding),
+    Assign {
+        target: Spanned<LValue>,
+        value: Spanned<Expr>,
+    },
+    /// Mutating method call: `blend.mix(rgb(0.5, 0.5, 0.5), hold = 0.1)` or `step_in(0.5)`.
+    Call {
+        receiver: Option<Spanned<LValue>>,
+        method: FuncRef,
+        args: Vec<Spanned<CallArg>>,
+    },
+    /// Statement-level conditional: `if cond { stmts } [else { stmts }]`.
+    If {
+        condition: Spanned<Expr>,
+        then_stmts: Vec<Spanned<Stmt>>,
+        else_stmts: Vec<Spanned<Stmt>>,
+    },
+}
+
+// ---------------------------------------------------------------------------
 // User-defined functions
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct FunctionDecl {
     pub name: FuncRef,
-    pub params: Vec<VarRef>,
+    pub params: Vec<Spanned<FieldDecl>>,
+    pub return_ty: Option<Spanned<TypeExpr>>,
     pub body: Spanned<Expr>,
 }
 
@@ -144,9 +338,24 @@ pub struct FunctionDecl {
 #[derive(Clone, Debug)]
 pub struct PatternDecl {
     pub root: TileRef,
+    /// Optional outer warp applied to the root fractal domain (`warp <kind>(...)`).
+    pub warp: Option<Spanned<WarpCall>>,
+    pub params: Option<Spanned<ParamsBlock>>,
+    pub uses: Vec<Spanned<SchemeUse>>,
     pub state: Spanned<StateBlock>,
-    pub color: Spanned<ColorExpr>,
+    pub shade: Spanned<ShadeSpec>,
     pub rules: Vec<Spanned<RuleDecl>>,
+}
+
+/// How a pattern produces leaf RGBA colors.
+#[derive(Clone, Debug)]
+pub enum ShadeSpec {
+    /// Legacy v1 form: `color (r, g, b, a)`
+    LegacyColor(Spanned<ColorExpr>),
+    /// Delegate directly to a `use`d scheme's `shade` block: `shade pal`
+    Scheme(VarRef),
+    /// Inline shade expression/block returning `color` or `vec4`: `shade { ... }`
+    Expr(Spanned<Expr>),
 }
 
 // ---------------------------------------------------------------------------
@@ -161,7 +370,9 @@ pub struct StateBlock {
 #[derive(Clone, Debug)]
 pub struct StateVar {
     pub name: VarRef,
-    /// `None` means the variable starts as `none` at the root.
+    /// Optional v2 type annotation (e.g. `u: Interval`, `depth_r: float`).
+    pub ty: Option<Spanned<TypeExpr>>,
+    /// `None` means either default-constructed (for a `struct` type) or `none` at root.
     pub initial: Option<Spanned<Expr>>,
 }
 
@@ -211,9 +422,9 @@ pub enum RuleBody {
 pub struct Substitution {
     pub tile: TileRef,
     pub partition: PartitionRef,
-    /// Tile-level state updates (sequential, applied before children expand).
-    pub updates: Vec<Spanned<StateUpdate>>,
-    /// Per-child state injection (pre-permutation: by canonical child name/index).
+    /// Tile-level statements (sequential, applied after scheme `on_split` and before children expand).
+    pub stmts: Vec<Spanned<Stmt>>,
+    /// Per-child state injection (pre-permutation: by canonical child selector).
     pub child_injections: Vec<Spanned<ChildInjection>>,
     /// Slot permutation(s). One entry per tile class (or one with `All` for uniform partitions).
     pub slot_orders: Vec<Spanned<SlotOrder>>,
@@ -225,15 +436,28 @@ pub struct StateUpdate {
     pub value: Spanned<Expr>,
 }
 
+/// Which subset of canonical children a `child ... { ... }` block targets.
+#[derive(Clone, Debug)]
+pub enum ChildSelector {
+    /// One or more specific children: `child 0 { ... }`, `child left_cut, right_cut { ... }`.
+    List(Vec<Spanned<ChildRef>>),
+    /// All children: `child * { ... }`.
+    All,
+    /// Complement — every child except those listed: `child !c { ... }`.
+    Except(Vec<Spanned<ChildRef>>),
+}
+
 #[derive(Clone, Debug)]
 pub struct ChildInjection {
-    pub child: Spanned<ChildRef>,
-    pub updates: Vec<Spanned<StateUpdate>>,
+    pub selector: Spanned<ChildSelector>,
+    pub stmts: Vec<Spanned<Stmt>>,
     /// Optional alignment override (discrete orientation from symmetry group).
     /// The specific implementation of this feature is uncertain and subject to change.
     pub alignment: Option<Spanned<Expr>>,
     /// Optional tile-type override for this child slot (§7.3.4).
     pub tile_override: Option<Spanned<Expr>>,
+    /// Optional recursive warp applied inside this child tile (`warp <kind>(...)`).
+    pub warp: Option<Spanned<WarpCall>>,
 }
 
 /// Reference to a child in a substitution block: by author-assigned name or by index.
@@ -288,12 +512,42 @@ pub enum Expr {
     /// `append(x, e)` — append element to a list.
     Append(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
 
+    // Vector & color constructors (v2)
+    Vec2(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    Vec3(Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    Vec4(Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    Rgb(Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    /// `rgba(r, g, b, a)` or `rgba(c, a)`
+    Rgba(Vec<Spanned<Expr>>),
+
+    // Struct literal: `Interval { lo = 0.0, hi = 0.5 }`
+    StructInit {
+        ty: TypeRef,
+        fields: Vec<Spanned<(VarRef, Spanned<Expr>)>>,
+    },
+
+    // Field access & method calls (v2)
+    FieldAccess(Box<Spanned<Expr>>, Spanned<String>),
+    MethodCall {
+        receiver: Box<Spanned<Expr>>,
+        method: FuncRef,
+        args: Vec<Spanned<CallArg>>,
+    },
+
+    // Expression block with `let` bindings (v2)
+    Block {
+        lets: Vec<Spanned<LetBinding>>,
+        expr: Box<Spanned<Expr>>,
+    },
+
     // Variable access
     Var(VarRef),
 
     // Built-in geometric inputs
     PosX,
     PosY,
+    /// `local` — tile-local canonical coordinates (`vec2`), usable in `shade`.
+    Local,
     Scale,
     Orientation,
     Shear,
@@ -320,9 +574,14 @@ pub enum Expr {
     Abs(Box<Spanned<Expr>>),
     Log(Box<Spanned<Expr>>),
 
-    // Interpolation / clamping
+    // Interpolation / clamping / vector math
     Lerp(Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>),
     Clamp(Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    Length(Box<Spanned<Expr>>),
+    Dot(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    Min(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    Max(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    Smoothstep(Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>),
 
     // Null coalescing: `x ? default`
     NullCoalesce(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
@@ -354,7 +613,7 @@ pub enum Expr {
     // User-defined function call
     Call {
         func: FuncRef,
-        args: Vec<Spanned<Expr>>,
+        args: Vec<Spanned<CallArg>>,
     },
 }
 
@@ -366,6 +625,133 @@ pub enum Expr {
 pub struct Point {
     pub x: f64,
     pub y: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic / parametric geometry expressions (ordered constructive DAG)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeomBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// Scalar expression used inside `tile` and `partition` geometric constructions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GeomScalar {
+    Number(f64),
+    /// Built-in constant (`phi`, `pi`, `tau`) or pattern float param name.
+    Ident(String),
+    Neg(Box<GeomScalar>),
+    BinOp {
+        op: GeomBinOp,
+        lhs: Box<GeomScalar>,
+        rhs: Box<GeomScalar>,
+    },
+    /// Built-in math call: `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `deg`, `rad`, `abs`, `min`, `max`.
+    Call {
+        func: String,
+        args: Vec<GeomScalar>,
+    },
+    /// Euclidean distance `dist(a, b)`.
+    Dist(Box<GeomPoint>, Box<GeomPoint>),
+    /// Direction angle (radians) `angle(a, b)`.
+    Angle(Box<GeomPoint>, Box<GeomPoint>),
+    /// Point coordinate extraction `x(p)` / `y(p)`.
+    CoordX(Box<GeomPoint>),
+    CoordY(Box<GeomPoint>),
+}
+
+/// Local or cross-partition vertex reference inside a geometry expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeomVertRef {
+    /// Local vertex in the current tile/partition (`v0`, `a`, `mid`).
+    Local(String),
+    /// Vertex from the surrounding parent partition (`parent.a`), transported into this tile's space.
+    Parent(String),
+    /// Vertex from a child partition (`child.0.e0` or `child.rc.mid`), transported into this tile's space.
+    Child {
+        child: String,
+        vertex: String,
+    },
+    /// Vertex from a sibling tile's partition (`sibling.0.a` or `sibling.sq.mid`), transported via parent.
+    Sibling {
+        sibling: String,
+        vertex: String,
+    },
+}
+
+/// Point-valued symbolic construction expression evaluated strictly in declaration order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GeomPoint {
+    /// Explicit coordinate expression `(ex, ey)`.
+    Coords(Box<GeomScalar>, Box<GeomScalar>),
+    /// Local or cross-partition vertex reference.
+    Ref(GeomVertRef),
+    /// Linear interpolation `lerp(a, b, t)`.
+    Lerp {
+        a: Box<GeomPoint>,
+        b: Box<GeomPoint>,
+        t: Box<GeomScalar>,
+    },
+    /// Midpoint `mid(a, b)`.
+    Mid(Box<GeomPoint>, Box<GeomPoint>),
+    /// Perpendicular foot (altitude projection) of `p` onto line `a -- b`: `foot(p, a -- b)`.
+    Foot {
+        p: Box<GeomPoint>,
+        a: Box<GeomPoint>,
+        b: Box<GeomPoint>,
+    },
+    /// Line-line intersection `intersect(a -- b, c -- d)`.
+    Intersect {
+        a: Box<GeomPoint>,
+        b: Box<GeomPoint>,
+        c: Box<GeomPoint>,
+        d: Box<GeomPoint>,
+    },
+    /// Line through `p` parallel to `a -- b`, intersected with line `e0 -- e1`: `parallel(p, a -- b, e0 -- e1)`.
+    Parallel {
+        p: Box<GeomPoint>,
+        a: Box<GeomPoint>,
+        b: Box<GeomPoint>,
+        e0: Box<GeomPoint>,
+        e1: Box<GeomPoint>,
+    },
+    /// Shift `p` perpendicular to `a -- b` by signed distance `d`: `offset(p, a -- b, d)`.
+    Offset {
+        p: Box<GeomPoint>,
+        a: Box<GeomPoint>,
+        b: Box<GeomPoint>,
+        d: Box<GeomScalar>,
+    },
+    /// Compass circle-circle intersection `circle_hit(c1, r1, c2, r2, sign)` (`+1` or `-1`).
+    CircleHit {
+        c1: Box<GeomPoint>,
+        r1: Box<GeomScalar>,
+        c2: Box<GeomPoint>,
+        r2: Box<GeomScalar>,
+        sign: i8,
+    },
+    /// Compass circle-line intersection `circle_line(c, r, a -- b, sign)` (`+1` or `-1`).
+    CircleLine {
+        c: Box<GeomPoint>,
+        r: Box<GeomScalar>,
+        a: Box<GeomPoint>,
+        b: Box<GeomPoint>,
+        sign: i8,
+    },
+    /// Rotate `p` around `origin` by `angle` radians (use `deg(...)` for degrees): `rot(p, origin, angle)`.
+    Rot {
+        p: Box<GeomPoint>,
+        origin: Box<GeomPoint>,
+        angle: Box<GeomScalar>,
+    },
+    /// Vector addition / subtraction of points: `p + q`, `p - q`.
+    Add(Box<GeomPoint>, Box<GeomPoint>),
+    Sub(Box<GeomPoint>, Box<GeomPoint>),
 }
 
 // ---------------------------------------------------------------------------

@@ -17,6 +17,8 @@ use crate::parser::parse;
 pub fn canonicalize(file: File) -> File {
     let mut tiles: Vec<Spanned<Item>> = Vec::new();
     let mut partitions: Vec<Spanned<Item>> = Vec::new();
+    let mut structs: Vec<Spanned<Item>> = Vec::new();
+    let mut schemes: Vec<Spanned<Item>> = Vec::new();
     let mut functions: Vec<Spanned<Item>> = Vec::new();
     let mut patterns: Vec<Spanned<Item>> = Vec::new();
 
@@ -24,6 +26,8 @@ pub fn canonicalize(file: File) -> File {
         match &item.node {
             Item::Tile(_)      => tiles.push(item),
             Item::Partition(_) => partitions.push(item),
+            Item::Struct(_)    => structs.push(item),
+            Item::Scheme(_)    => schemes.push(item),
             Item::Function(_)  => functions.push(item),
             Item::Pattern(_)   => patterns.push(item),
         }
@@ -47,13 +51,16 @@ pub fn canonicalize(file: File) -> File {
         item
     }).collect::<Vec<_>>();
 
-    // Round vertex coordinates.
+    // Round plain literal vertex coordinates (leave symbolic expressions untouched!).
     let mut all_items = Vec::new();
     for mut item in tiles {
         if let Item::Tile(ref mut t) = item.node {
-            for pt in &mut t.canonical {
-                pt.node.x = round6(pt.node.x);
-                pt.node.y = round6(pt.node.y);
+            for (i, pt) in t.canonical.iter_mut().enumerate() {
+                let is_symbolic = t.canonical_exprs.get(i).map_or(false, |e| e.is_some());
+                if !is_symbolic {
+                    pt.node.x = round6(pt.node.x);
+                    pt.node.y = round6(pt.node.y);
+                }
             }
         }
         all_items.push(item);
@@ -61,25 +68,32 @@ pub fn canonicalize(file: File) -> File {
     for mut item in partitions {
         if let Item::Partition(ref mut p) = item.node {
             for v in &mut p.vertices {
-                v.node.pos.node.x = round6(v.node.pos.node.x);
-                v.node.pos.node.y = round6(v.node.pos.node.y);
+                if v.node.expr.is_none() {
+                    v.node.pos.node.x = round6(v.node.pos.node.x);
+                    v.node.pos.node.y = round6(v.node.pos.node.y);
+                }
             }
         }
         all_items.push(item);
     }
+    all_items.extend(structs);
+    all_items.extend(schemes);
     all_items.extend(functions);
     all_items.extend(patterns);
 
     let canonical = File { items: all_items };
 
-    // Round-trip through the printer to normalise whitespace and update spans.
+    // Round-trip through the printer to normalise whitespace and update spans,
+    // then re-resolve symbolic geometry expressions into exact numeric coordinates.
     let text = print_file(&canonical);
-    let (reparsed, _) = parse(&text);
+    let (mut reparsed, _) = parse(&text);
+    let mut ignored = Vec::new();
+    super::geom_eval::resolve_file_geometry(&mut reparsed, &mut ignored);
     reparsed
 }
 
 fn round6(x: f64) -> f64 {
-    (x * 1_000_000.0).round() / 1_000_000.0
+    (x * 1_000_000_000.0).round() / 1_000_000_000.0
 }
 
 fn tile_name<'a>(item: &'a Spanned<Item>) -> &'a str {

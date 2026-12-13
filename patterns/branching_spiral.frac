@@ -1,0 +1,97 @@
+# Smooth Conformal Logarithmic Spiral with Recursive Branching Warps
+# Uses a simple curved-cut square partition wrapped in `log_polar` (no corner-cutting!),
+# plus a recursive inner `swirl` warp inside child 1 so secondary spirals branch off the main arm.
+
+tile sq {
+    sides 4
+    canonical (0.0, 0.0) (1.0, 0.0) (1.0, 1.0) (0.0, 1.0)
+}
+
+partition sq.branch_split {
+    edge bot = lerp(v0, v1, 0.5)
+    edge right = lerp(v1, v2, 0.5)
+    edge top = lerp(v2, v3, 0.5)
+    edge left = lerp(v3, v0, 0.5)
+    interior mid = (0.5, 0.5)
+    cut bot -- mid arc 0.22
+    cut mid -- top arc -0.22
+    cut left -- mid arc -0.18
+    cut mid -- right arc 0.18
+    child 0 = inner_a : sq
+    child 1 = branch_b : sq
+    child 2 = outer_c : sq
+    child 3 = inner_d : sq
+}
+
+struct Interval {
+    lo: float = 0.0
+    hi: float = 1.0
+
+    fn mid() -> float { (lo + hi) * 0.5 }
+
+    mut fn step_in(t: float) {
+        hi = lerp(lo, hi, t)
+    }
+
+    mut fn step_out(t: float) {
+        lo = lerp(hi, lo, t)
+    }
+}
+
+scheme SpiralPalette {
+    params {
+        out_spiral: color = rgb(0.95, 0.80, 0.22)
+        in_spiral:  color = rgb(0.98, 0.96, 0.92)
+        out_edge:   color = rgb(0.08, 0.42, 0.92)
+        in_edge:    color = rgb(0.06, 0.08, 0.34)
+    }
+
+    state {
+        u: Interval
+        v: Interval
+    }
+
+    shade {
+        let top = lerp(out_spiral, in_spiral, u.mid())
+        let bot = lerp(out_edge, in_edge, u.mid())
+        let c = lerp(bot, top, v.mid())
+        rgba(c, 1.0)
+    }
+}
+
+pattern {
+    root sq
+    warp log_polar(turns = turns, growth = growth)
+
+    params {
+        turns: float(0.25..3.0) = 1.25
+        growth: float(0.6..4.0) = 2.4
+        branch_twist: float(-3.0..3.0) = 1.35
+    }
+
+    use SpiralPalette as pal
+
+    shade pal
+
+    rule sq -> sq.branch_split {
+        child inner_a {
+            pal.u.step_in(0.55)
+            pal.v.step_in(0.55)
+        }
+        child branch_b {
+            alignment = d4.r90
+            warp swirl(strength = branch_twist, falloff = 0.52)
+            pal.u.step_out(0.55)
+            pal.v.step_in(0.55)
+        }
+        child outer_c {
+            pal.u.step_out(0.55)
+            pal.v.step_out(0.55)
+        }
+        child inner_d {
+            alignment = d4.r270
+            pal.u.step_in(0.55)
+            pal.v.step_out(0.55)
+        }
+    }
+}

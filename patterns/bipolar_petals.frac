@@ -1,0 +1,93 @@
+# Bipolar Conformal Double-Spiral with Watertight Curvilinear Arc Cuts
+# Diverges smoothly from the left pole and converges asymptotically into the right pole,
+# filling the domain with zero gaps using circular-arc Coons patches inside a bipolar warp.
+
+tile sq {
+    sides 4
+    canonical (0.0, 0.0) (1.0, 0.0) (1.0, 1.0) (0.0, 1.0)
+}
+
+partition sq.petal_split {
+    edge bot = lerp(v0, v1, 0.5)
+    edge right = lerp(v1, v2, 0.5)
+    edge top = lerp(v2, v3, 0.5)
+    edge left = lerp(v3, v0, 0.5)
+    interior mid = (0.5, 0.5)
+    cut bot -- mid arc 0.30
+    cut mid -- top arc -0.30
+    cut left -- mid arc -0.30
+    cut mid -- right arc 0.30
+    child 0 = c0 : sq
+    child 1 = c1 : sq
+    child 2 = c2 : sq
+    child 3 = c3 : sq
+}
+
+struct Interval {
+    lo: float = 0.0
+    hi: float = 1.0
+
+    fn mid() -> float { (lo + hi) * 0.5 }
+    mut fn low() { hi = (lo + hi) * 0.5 }
+    mut fn high() { lo = (lo + hi) * 0.5 }
+}
+
+scheme BipolarPalette {
+    params {
+        pole_a: color = rgb(0.95, 0.36, 0.42)
+        pole_b: color = rgb(0.16, 0.78, 0.88)
+        accent: color = rgb(0.98, 0.86, 0.34)
+        deep:   color = rgb(0.08, 0.07, 0.22)
+    }
+
+    state {
+        u: Interval
+        v: Interval
+        alt: float = 0.0
+    }
+
+    mut fn toggle() {
+        alt = 1.0 - alt
+    }
+
+    shade {
+        let base = lerp(pole_a, pole_b, u.mid())
+        let trim = lerp(deep, accent, v.mid())
+        rgba(lerp(base, trim, 0.25 + 0.35 * alt), 1.0)
+    }
+}
+
+pattern {
+    root sq
+    warp bipolar(focus = 1.0, scale_u = spread, scale_v = 3.14159265, twist = twist)
+
+    params {
+        spread: float(1.0..4.0) = 2.4
+        twist: float(-1.57..1.57) = 0.45
+    }
+
+    use BipolarPalette as pal
+
+    shade pal
+
+    rule sq -> sq.petal_split {
+        child c0 {
+            pal.u.low()
+            pal.v.low()
+        }
+        child c1 {
+            pal.u.high()
+            pal.v.low()
+            pal.toggle()
+        }
+        child c2 {
+            pal.u.low()
+            pal.v.high()
+            pal.toggle()
+        }
+        child c3 {
+            pal.u.high()
+            pal.v.high()
+        }
+    }
+}

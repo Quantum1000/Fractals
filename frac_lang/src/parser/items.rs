@@ -21,6 +21,9 @@ impl Parser {
 
         let mut sides: Option<Spanned<u32>> = None;
         let mut canonical: Vec<Spanned<Point>> = Vec::new();
+        let mut canonical_exprs: Vec<Option<GeomPoint>> = Vec::new();
+        let mut edge_curves: Vec<Spanned<TileEdgeCurve>> = Vec::new();
+        let mut warp: Option<Spanned<WarpCall>> = None;
         let mut symmetry: Option<Spanned<SymmetryGroup>> = None;
 
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
@@ -34,9 +37,30 @@ impl Parser {
                 }
                 Token::Ident(ref s) if s == "canonical" => {
                     self.advance();
-                    while self.at(&Token::LParen) {
-                        canonical.push(self.parse_point());
+                    while self.starts_canonical_point() {
+                        let (pt, expr) = self.parse_point_or_geom_expr();
+                        canonical.push(pt);
+                        canonical_exprs.push(expr);
                     }
+                }
+                Token::KwEdge => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let idx_start = self.current_span().start;
+                    let idx = self.expect_u32();
+                    let idx_end = self.current_span().start;
+                    let curve = self.parse_optional_edge_curve();
+                    let end = self.current_span().start;
+                    edge_curves.push(Spanned::new(
+                        TileEdgeCurve {
+                            edge_index: Spanned::new(idx, Span { start: idx_start, end: idx_end }),
+                            curve,
+                        },
+                        Span { start, end },
+                    ));
+                }
+                Token::Ident(ref s) if s == "warp" => {
+                    warp = Some(self.parse_warp_call());
                 }
                 Token::Ident(ref s) if s == "symmetry" => {
                     let start = self.current_span().start;
@@ -60,7 +84,62 @@ impl Parser {
             Spanned::new(0, span)
         });
 
-        TileDecl { name, sides, canonical, symmetry }
+        let has_any_expr = canonical_exprs.iter().any(|e| e.is_some());
+        if !has_any_expr {
+            canonical_exprs.clear();
+        }
+
+        TileDecl { name, sides, canonical, canonical_exprs, edge_curves, warp, symmetry }
+    }
+
+    fn starts_canonical_point(&self) -> bool {
+        match &self.peek().node {
+            Token::LParen => true,
+            Token::Ident(s) if s != "sides" && s != "symmetry" && s != "canonical" && s != "warp" => true,
+            _ => false,
+        }
+    }
+
+    /// Parse an optional curve modifier: `arc <geom_scalar>` or `bezier <geom_point> <geom_point>`.
+    fn parse_optional_edge_curve(&mut self) -> EdgeCurve {
+        match self.peek().node.clone() {
+            Token::Ident(ref s) if s == "arc" => {
+                self.advance();
+                let gs = self.parse_geom_scalar();
+                if let Some(val) = geom_scalar_as_literal(&gs) {
+                    EdgeCurve::Arc { bulge: val, bulge_expr: None }
+                } else {
+                    EdgeCurve::Arc { bulge: 0.0, bulge_expr: Some(gs) }
+                }
+            }
+            Token::Ident(ref s) if s == "bezier" => {
+                self.advance();
+                let (p1, e1) = self.parse_point_or_geom_expr();
+                let (p2, e2) = self.parse_point_or_geom_expr();
+                EdgeCurve::Bezier {
+                    c1: p1.node,
+                    c2: p2.node,
+                    c1_expr: e1,
+                    c2_expr: e2,
+                }
+            }
+            _ => EdgeCurve::Line,
+        }
+    }
+
+    /// Parse `warp <kind>(<args...>)`.
+    fn parse_warp_call(&mut self) -> Spanned<WarpCall> {
+        let start = self.current_span().start;
+        self.advance(); // consume `warp`
+        let kind = self.expect_ident();
+        let args = if self.at(&Token::LParen) {
+            self.parse_call_args()
+        } else {
+            Vec::new()
+        };
+        self.eat(&Token::Semicolon);
+        let end = self.current_span().start;
+        Spanned::new(WarpCall { kind, args }, Span { start, end })
     }
 
     pub(super) fn expect_u32(&mut self) -> u32 {
@@ -74,14 +153,367 @@ impl Parser {
         }
     }
 
-    pub(super) fn parse_point(&mut self) -> Spanned<Point> {
+    /// Parse a point literal `(x, y)` or symbolic geometry expression (e.g. `lerp(v0, v1, 1/phi)`).
+    /// Plain numeric `(x, y)` returns `(Spanned<Point>, None)` for fast-path backwards compatibility.
+    pub(super) fn parse_point_or_geom_expr(&mut self) -> (Spanned<Point>, Option<GeomPoint>) {
         let start = self.current_span().start;
-        self.expect(&Token::LParen);
-        let x = self.parse_number_f64();
-        self.expect(&Token::Comma);
-        let y = self.parse_number_f64();
-        self.expect(&Token::RParen);
-        Spanned::new(Point { x, y }, Span { start, end: self.current_span().start })
+        let gp = self.parse_geom_point();
+        let end = self.current_span().start;
+        if let GeomPoint::Coords(ref ex, ref ey) = gp {
+            if let (Some(x), Some(y)) = (geom_scalar_as_literal(ex), geom_scalar_as_literal(ey)) {
+                return (Spanned::new(Point { x, y }, Span { start, end }), None);
+            }
+        }
+        (Spanned::new(Point { x: 0.0, y: 0.0 }, Span { start, end }), Some(gp))
+    }
+
+    pub(super) fn parse_geom_point(&mut self) -> GeomPoint {
+        let mut lhs = self.parse_geom_point_primary();
+        loop {
+            if self.eat(&Token::Plus) {
+                let rhs = self.parse_geom_point_primary();
+                lhs = GeomPoint::Add(Box::new(lhs), Box::new(rhs));
+            } else if self.at(&Token::Minus) {
+                // Only treat `-` as point subtraction when followed by a point starter (not `--`!)
+                self.advance();
+                let rhs = self.parse_geom_point_primary();
+                lhs = GeomPoint::Sub(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        lhs
+    }
+
+    fn parse_geom_segment(&mut self) -> (GeomPoint, GeomPoint) {
+        let a = self.parse_geom_point();
+        self.expect(&Token::DashDash);
+        let b = self.parse_geom_point();
+        (a, b)
+    }
+
+    fn parse_geom_sign_arg(&mut self) -> i8 {
+        if self.eat(&Token::Plus) {
+            if let Token::Int(n) = self.peek().node {
+                self.advance();
+                if n == 0 { return 1; }
+            }
+            return 1;
+        }
+        if self.eat(&Token::Minus) {
+            if let Token::Int(_) = self.peek().node {
+                self.advance();
+            }
+            return -1;
+        }
+        if let Token::Int(n) = self.peek().node {
+            self.advance();
+            return if n == 0 { -1 } else { 1 };
+        }
+        1
+    }
+
+    fn parse_geom_point_primary(&mut self) -> GeomPoint {
+        match self.peek().node.clone() {
+            Token::LParen => {
+                self.advance();
+                let ex = self.parse_geom_scalar();
+                self.expect(&Token::Comma);
+                let ey = self.parse_geom_scalar();
+                self.expect(&Token::RParen);
+                GeomPoint::Coords(Box::new(ex), Box::new(ey))
+            }
+            Token::KwChild => {
+                // Cross-partition child vertex ref: `child.<idx_or_name>.<vert>`
+                self.advance();
+                self.expect(&Token::Dot);
+                let child = self.expect_ident_or_u32_string();
+                self.expect(&Token::Dot);
+                let vertex = self.expect_ident_string();
+                GeomPoint::Ref(GeomVertRef::Child { child, vertex })
+            }
+            Token::Ident(name) => {
+                // Cross-partition `parent.<vert>` or `sibling.<idx_or_name>.<vert>`
+                if name == "parent" && self.peek2().node == Token::Dot {
+                    self.advance();
+                    self.advance();
+                    let vertex = self.expect_ident_string();
+                    return GeomPoint::Ref(GeomVertRef::Parent(vertex));
+                }
+                if name == "sibling" && self.peek2().node == Token::Dot {
+                    self.advance();
+                    self.advance();
+                    let sibling = self.expect_ident_or_u32_string();
+                    self.expect(&Token::Dot);
+                    let vertex = self.expect_ident_string();
+                    return GeomPoint::Ref(GeomVertRef::Sibling { sibling, vertex });
+                }
+
+                // Geometry constructor call: `lerp(...)`, `mid(...)`, `foot(...)`, `intersect(...)`,
+                // `parallel(...)`, `offset(...)`, `circle_hit(...)`, `circle_line(...)`, `rot(...)`
+                if self.peek2().node == Token::LParen {
+                    self.advance(); // ident
+                    self.advance(); // '('
+                    let gp = match name.as_str() {
+                        "lerp" => {
+                            let a = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let b = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let t = self.parse_geom_scalar();
+                            GeomPoint::Lerp { a: Box::new(a), b: Box::new(b), t: Box::new(t) }
+                        }
+                        "mid" => {
+                            let a = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let b = self.parse_geom_point();
+                            GeomPoint::Mid(Box::new(a), Box::new(b))
+                        }
+                        "foot" => {
+                            let p = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let (a, b) = self.parse_geom_segment();
+                            GeomPoint::Foot { p: Box::new(p), a: Box::new(a), b: Box::new(b) }
+                        }
+                        "intersect" => {
+                            let (a, b) = self.parse_geom_segment();
+                            self.expect(&Token::Comma);
+                            let (c, d) = self.parse_geom_segment();
+                            GeomPoint::Intersect {
+                                a: Box::new(a),
+                                b: Box::new(b),
+                                c: Box::new(c),
+                                d: Box::new(d),
+                            }
+                        }
+                        "parallel" => {
+                            let p = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let (a, b) = self.parse_geom_segment();
+                            self.expect(&Token::Comma);
+                            let (e0, e1) = self.parse_geom_segment();
+                            GeomPoint::Parallel {
+                                p: Box::new(p),
+                                a: Box::new(a),
+                                b: Box::new(b),
+                                e0: Box::new(e0),
+                                e1: Box::new(e1),
+                            }
+                        }
+                        "offset" => {
+                            let p = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let (a, b) = self.parse_geom_segment();
+                            self.expect(&Token::Comma);
+                            let d = self.parse_geom_scalar();
+                            GeomPoint::Offset {
+                                p: Box::new(p),
+                                a: Box::new(a),
+                                b: Box::new(b),
+                                d: Box::new(d),
+                            }
+                        }
+                        "circle_hit" => {
+                            let c1 = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let r1 = self.parse_geom_scalar();
+                            self.expect(&Token::Comma);
+                            let c2 = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let r2 = self.parse_geom_scalar();
+                            let sign = if self.eat(&Token::Comma) {
+                                self.parse_geom_sign_arg()
+                            } else {
+                                1
+                            };
+                            GeomPoint::CircleHit {
+                                c1: Box::new(c1),
+                                r1: Box::new(r1),
+                                c2: Box::new(c2),
+                                r2: Box::new(r2),
+                                sign,
+                            }
+                        }
+                        "circle_line" => {
+                            let c = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let r = self.parse_geom_scalar();
+                            self.expect(&Token::Comma);
+                            let (a, b) = self.parse_geom_segment();
+                            let sign = if self.eat(&Token::Comma) {
+                                self.parse_geom_sign_arg()
+                            } else {
+                                1
+                            };
+                            GeomPoint::CircleLine {
+                                c: Box::new(c),
+                                r: Box::new(r),
+                                a: Box::new(a),
+                                b: Box::new(b),
+                                sign,
+                            }
+                        }
+                        "rot" => {
+                            let p = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let origin = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let angle = self.parse_geom_scalar();
+                            GeomPoint::Rot {
+                                p: Box::new(p),
+                                origin: Box::new(origin),
+                                angle: Box::new(angle),
+                            }
+                        }
+                        _ => {
+                            let span = self.current_span();
+                            self.error(format!("unknown geometry constructor `{name}`"), span);
+                            GeomPoint::Coords(Box::new(GeomScalar::Number(0.0)), Box::new(GeomScalar::Number(0.0)))
+                        }
+                    };
+                    self.expect(&Token::RParen);
+                    return gp;
+                }
+
+                // Local vertex reference (`v0`, `a`, `mid`, ...)
+                self.advance();
+                GeomPoint::Ref(GeomVertRef::Local(name))
+            }
+            _ => {
+                let span = self.current_span();
+                self.error(format!("expected point or geometry expression, found {}", self.peek().node.describe()), span);
+                GeomPoint::Coords(Box::new(GeomScalar::Number(0.0)), Box::new(GeomScalar::Number(0.0)))
+            }
+        }
+    }
+
+    pub(super) fn parse_geom_scalar(&mut self) -> GeomScalar {
+        let mut lhs = self.parse_geom_scalar_mul();
+        loop {
+            if self.eat(&Token::Plus) {
+                let rhs = self.parse_geom_scalar_mul();
+                lhs = GeomScalar::BinOp { op: GeomBinOp::Add, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            } else if self.eat(&Token::Minus) {
+                let rhs = self.parse_geom_scalar_mul();
+                lhs = GeomScalar::BinOp { op: GeomBinOp::Sub, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            } else {
+                break;
+            }
+        }
+        lhs
+    }
+
+    fn parse_geom_scalar_mul(&mut self) -> GeomScalar {
+        let mut lhs = self.parse_geom_scalar_unary();
+        loop {
+            if self.eat(&Token::Star) {
+                let rhs = self.parse_geom_scalar_unary();
+                lhs = GeomScalar::BinOp { op: GeomBinOp::Mul, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            } else if self.eat(&Token::Slash) {
+                let rhs = self.parse_geom_scalar_unary();
+                lhs = GeomScalar::BinOp { op: GeomBinOp::Div, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            } else {
+                break;
+            }
+        }
+        lhs
+    }
+
+    fn parse_geom_scalar_unary(&mut self) -> GeomScalar {
+        if self.eat(&Token::Minus) {
+            let inner = self.parse_geom_scalar_unary();
+            return GeomScalar::Neg(Box::new(inner));
+        }
+        if self.eat(&Token::Plus) {
+            return self.parse_geom_scalar_unary();
+        }
+        match self.peek().node.clone() {
+            Token::Float(f) => {
+                self.advance();
+                GeomScalar::Number(f)
+            }
+            Token::Int(n) => {
+                self.advance();
+                GeomScalar::Number(n as f64)
+            }
+            Token::LParen => {
+                self.advance();
+                let inner = self.parse_geom_scalar();
+                self.expect(&Token::RParen);
+                inner
+            }
+            Token::Ident(name) => {
+                if self.peek2().node == Token::LParen {
+                    self.advance(); // ident
+                    self.advance(); // '('
+                    let res = match name.as_str() {
+                        "dist" => {
+                            let a = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let b = self.parse_geom_point();
+                            GeomScalar::Dist(Box::new(a), Box::new(b))
+                        }
+                        "angle" => {
+                            let a = self.parse_geom_point();
+                            self.expect(&Token::Comma);
+                            let b = self.parse_geom_point();
+                            GeomScalar::Angle(Box::new(a), Box::new(b))
+                        }
+                        "x" => {
+                            let p = self.parse_geom_point();
+                            GeomScalar::CoordX(Box::new(p))
+                        }
+                        "y" => {
+                            let p = self.parse_geom_point();
+                            GeomScalar::CoordY(Box::new(p))
+                        }
+                        _ => {
+                            let mut args = Vec::new();
+                            if !self.at(&Token::RParen) {
+                                args.push(self.parse_geom_scalar());
+                                while self.eat(&Token::Comma) {
+                                    args.push(self.parse_geom_scalar());
+                                }
+                            }
+                            GeomScalar::Call { func: name, args }
+                        }
+                    };
+                    self.expect(&Token::RParen);
+                    res
+                } else {
+                    self.advance();
+                    GeomScalar::Ident(name)
+                }
+            }
+            _ => {
+                let span = self.current_span();
+                self.error(format!("expected numeric or geometry scalar expression, found {}", self.peek().node.describe()), span);
+                GeomScalar::Number(0.0)
+            }
+        }
+    }
+
+    fn expect_ident_or_u32_string(&mut self) -> String {
+        match self.peek().node.clone() {
+            Token::Ident(s) => { self.advance(); s }
+            Token::Int(n) => { self.advance(); n.to_string() }
+            _ => {
+                let span = self.current_span();
+                self.error(format!("expected identifier or child index, found {}", self.peek().node.describe()), span);
+                String::new()
+            }
+        }
+    }
+
+    fn expect_ident_string(&mut self) -> String {
+        match self.peek().node.clone() {
+            Token::Ident(s) => { self.advance(); s }
+            _ => {
+                let span = self.current_span();
+                self.error(format!("expected identifier, found {}", self.peek().node.describe()), span);
+                String::new()
+            }
+        }
     }
 
     pub(super) fn parse_number_f64(&mut self) -> f64 {
@@ -148,6 +580,7 @@ impl Parser {
         self.expect(&Token::LBrace);
 
         let mut vertices = Vec::new();
+        let mut guides = Vec::new();
         let mut cuts = Vec::new();
         let mut child_names = Vec::new();
 
@@ -163,9 +596,31 @@ impl Parser {
                     };
                     let vname = self.expect_vertex_ref();
                     self.expect(&Token::Equals);
-                    let pos = self.parse_point();
+                    let (pos, expr) = self.parse_point_or_geom_expr();
                     let end = self.current_span().start;
-                    vertices.push(Spanned::new(PartitionVertex { kind, name: vname, pos }, Span { start, end }));
+                    vertices.push(Spanned::new(PartitionVertex { kind, name: vname, pos, expr }, Span { start, end }));
+                }
+                Token::Ident(ref s) if s == "aux" => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let vname = self.expect_vertex_ref();
+                    self.expect(&Token::Equals);
+                    let (pos, expr) = self.parse_point_or_geom_expr();
+                    let end = self.current_span().start;
+                    vertices.push(Spanned::new(
+                        PartitionVertex { kind: VertexKind::Aux, name: vname, pos, expr },
+                        Span { start, end },
+                    ));
+                }
+                Token::Ident(ref s) if s == "guide" => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let from = self.expect_vertex_ref();
+                    self.expect(&Token::DashDash);
+                    let to = self.expect_vertex_ref();
+                    let curve = self.parse_optional_edge_curve();
+                    let end = self.current_span().start;
+                    guides.push(Spanned::new(Cut { from, to, curve }, Span { start, end }));
                 }
                 Token::KwCut => {
                     let start = self.current_span().start;
@@ -173,8 +628,9 @@ impl Parser {
                     let from = self.expect_vertex_ref();
                     self.expect(&Token::DashDash);
                     let to = self.expect_vertex_ref();
+                    let curve = self.parse_optional_edge_curve();
                     let end = self.current_span().start;
-                    cuts.push(Spanned::new(Cut { from, to }, Span { start, end }));
+                    cuts.push(Spanned::new(Cut { from, to, curve }, Span { start, end }));
                 }
                 Token::KwChild => {
                     // §4.6 forms:
@@ -222,12 +678,352 @@ impl Parser {
             self.ensure_progress(_lp);
         }
         self.expect(&Token::RBrace);
-        PartitionDecl { tile, tile_is_class, name, vertices, cuts, child_names }
+        PartitionDecl { tile, tile_is_class, name, vertices, guides, cuts, child_names }
+    }
+
+    // -----------------------------------------------------------------------
+    // Type expressions (v2):
+    //   float [(lo..hi)] | bool | vec2 | vec3 | vec4 | color | perm
+    //   | group_elem [(d4)] | tile_ref | list(T) | StructName
+    //   followed by optional `?`
+    // -----------------------------------------------------------------------
+
+    pub(super) fn parse_type_expr(&mut self) -> Spanned<TypeExpr> {
+        let start = self.current_span().start;
+        let kind = match self.peek().node.clone() {
+            Token::KwColor => {
+                self.advance();
+                TypeExprKind::Color
+            }
+            Token::KwPerm => {
+                self.advance();
+                TypeExprKind::Perm
+            }
+            Token::Ident(ref s) if s == "float" => {
+                self.advance();
+                let range = if self.eat(&Token::LParen) {
+                    let lo = self.parse_number_f64();
+                    self.expect(&Token::DotDot);
+                    let hi = self.parse_number_f64();
+                    self.expect(&Token::RParen);
+                    Some((lo, hi))
+                } else {
+                    None
+                };
+                TypeExprKind::Float { range }
+            }
+            Token::Ident(ref s) if s == "bool" => { self.advance(); TypeExprKind::Bool }
+            Token::Ident(ref s) if s == "vec2" => { self.advance(); TypeExprKind::Vec2 }
+            Token::Ident(ref s) if s == "vec3" => { self.advance(); TypeExprKind::Vec3 }
+            Token::Ident(ref s) if s == "vec4" => { self.advance(); TypeExprKind::Vec4 }
+            Token::Ident(ref s) if s == "tile_ref" => { self.advance(); TypeExprKind::TileRef }
+            Token::Ident(ref s) if s == "group_elem" => {
+                self.advance();
+                let g = if self.eat(&Token::LParen) {
+                    let grp = self.parse_symmetry_group();
+                    self.expect(&Token::RParen);
+                    Some(grp)
+                } else {
+                    None
+                };
+                TypeExprKind::GroupElem(g)
+            }
+            Token::Ident(ref s) if s == "list" => {
+                self.advance();
+                self.expect(&Token::LParen);
+                let inner = self.parse_type_expr();
+                self.expect(&Token::RParen);
+                TypeExprKind::List(Box::new(inner.node))
+            }
+            Token::Ident(s) => {
+                self.advance();
+                TypeExprKind::Named(s)
+            }
+            _ => {
+                let span = self.current_span();
+                self.error(format!("expected type name, found {}", self.peek().node.describe()), span);
+                if !self.at(&Token::Eof) && !self.at(&Token::RBrace) && !self.at(&Token::RParen) {
+                    self.advance();
+                }
+                TypeExprKind::Float { range: None }
+            }
+        };
+        let nullable = self.eat(&Token::Question);
+        let end = self.current_span().start;
+        Spanned::new(TypeExpr { kind, nullable }, Span { start, end })
+    }
+
+    // name [: Type] [= expr]
+    fn parse_field_decl(&mut self) -> Spanned<FieldDecl> {
+        let start = self.current_span().start;
+        let name = self.expect_var_ref();
+        let ty = if self.eat(&Token::Colon) {
+            Some(self.parse_type_expr())
+        } else {
+            None
+        };
+        let default = if self.eat(&Token::Equals) {
+            Some(self.parse_expr())
+        } else {
+            None
+        };
+        let end = self.current_span().start;
+        Spanned::new(FieldDecl { name, ty, default }, Span { start, end })
+    }
+
+    // params { <field_decl> ... }
+    fn parse_params_block(&mut self) -> ParamsBlock {
+        self.expect(&Token::LBrace);
+        let mut params = Vec::new();
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
+            params.push(self.parse_field_decl());
+            self.eat(&Token::Semicolon);
+            self.ensure_progress(_lp);
+        }
+        self.expect(&Token::RBrace);
+        ParamsBlock { params }
+    }
+
+    // [mut] fn <name>(<param>, ...) [-> <Type>] { <body> }
+    fn parse_method_decl(&mut self) -> Spanned<MethodDecl> {
+        let start = self.current_span().start;
+        let is_mut = self.eat(&Token::KwMut);
+        self.expect(&Token::KwFn);
+        let name = self.expect_func_ref();
+        self.expect(&Token::LParen);
+        let mut params = Vec::new();
+        while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
+            let _lp = self.pos;
+            params.push(self.parse_field_decl());
+            if !self.eat(&Token::Comma) { break; }
+            self.ensure_progress(_lp);
+        }
+        self.expect(&Token::RParen);
+        let return_ty = if self.eat(&Token::Arrow) {
+            Some(self.parse_type_expr())
+        } else {
+            None
+        };
+        let body = if is_mut {
+            MethodBody::Stmts(self.parse_stmt_block())
+        } else {
+            MethodBody::Expr(self.parse_expr_block())
+        };
+        let end = self.current_span().start;
+        Spanned::new(MethodDecl { is_mut, name, params, return_ty, body }, Span { start, end })
+    }
+
+    // -----------------------------------------------------------------------
+    // Struct declaration (v2):
+    //   struct <Name> {
+    //     <field>: <Type> [= <expr>]
+    //     [mut] fn <name>(...) [-> <Type>] { ... }
+    //   }
+    // -----------------------------------------------------------------------
+
+    pub(super) fn parse_struct_decl(&mut self) -> StructDecl {
+        self.expect(&Token::KwStruct);
+        let name = self.expect_type_ref();
+        self.expect(&Token::LBrace);
+
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
+            match self.peek().node {
+                Token::KwFn | Token::KwMut => {
+                    methods.push(self.parse_method_decl());
+                }
+                Token::Ident(_) => {
+                    fields.push(self.parse_field_decl());
+                    self.eat(&Token::Semicolon);
+                }
+                _ => {
+                    let span = self.current_span();
+                    self.error(format!("unexpected token in struct block: {}", self.peek().node.describe()), span);
+                    self.advance();
+                }
+            }
+            self.ensure_progress(_lp);
+        }
+        self.expect(&Token::RBrace);
+        StructDecl { name, fields, methods }
+    }
+
+    // -----------------------------------------------------------------------
+    // Scheme declaration (v2):
+    //   scheme <Name> {
+    //     [params { ... }]
+    //     [state { ... }]
+    //     [on_split { ... }]
+    //     [mut] fn <name>(...) ...
+    //     [shade { ... }]
+    //   }
+    // -----------------------------------------------------------------------
+
+    pub(super) fn parse_scheme_decl(&mut self) -> SchemeDecl {
+        self.expect(&Token::KwScheme);
+        let name = self.expect_type_ref();
+        self.expect(&Token::LBrace);
+
+        let mut params = None;
+        let mut state = None;
+        let mut on_split = None;
+        let mut methods = Vec::new();
+        let mut shade = None;
+
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
+            match self.peek().node {
+                Token::KwParams => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let block = self.parse_params_block();
+                    let end = self.current_span().start;
+                    params = Some(Spanned::new(block, Span { start, end }));
+                }
+                Token::KwState => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let block = self.parse_state_block();
+                    let end = self.current_span().start;
+                    state = Some(Spanned::new(block, Span { start, end }));
+                }
+                Token::KwOnSplit => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let stmts = self.parse_stmt_block();
+                    let end = self.current_span().start;
+                    on_split = Some(Spanned::new(stmts, Span { start, end }));
+                }
+                Token::KwFn | Token::KwMut => {
+                    methods.push(self.parse_method_decl());
+                }
+                Token::KwShade => {
+                    self.advance();
+                    shade = Some(self.parse_expr_block());
+                }
+                _ => {
+                    let span = self.current_span();
+                    self.error(format!("unexpected token in scheme block: {}", self.peek().node.describe()), span);
+                    self.advance();
+                }
+            }
+            self.ensure_progress(_lp);
+        }
+        self.expect(&Token::RBrace);
+        SchemeDecl { name, params, state, on_split, methods, shade }
+    }
+
+    // -----------------------------------------------------------------------
+    // Statements (v2)
+    // -----------------------------------------------------------------------
+
+    fn parse_stmt_block(&mut self) -> Vec<Spanned<Stmt>> {
+        self.expect(&Token::LBrace);
+        let mut stmts = Vec::new();
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
+            stmts.push(self.parse_stmt());
+            self.eat(&Token::Semicolon);
+            self.ensure_progress(_lp);
+        }
+        self.expect(&Token::RBrace);
+        stmts
+    }
+
+    fn parse_stmt(&mut self) -> Spanned<Stmt> {
+        let start = self.current_span().start;
+        match self.peek().node.clone() {
+            Token::KwLet => {
+                self.advance();
+                let name = self.expect_var_ref();
+                self.expect(&Token::Equals);
+                let value = self.parse_expr();
+                let end = self.current_span().start;
+                Spanned::new(Stmt::Let(LetBinding { name, value }), Span { start, end })
+            }
+            Token::KwIf => {
+                self.advance();
+                let condition = self.parse_expr_no_struct();
+                let then_stmts = self.parse_stmt_block();
+                let else_stmts = if self.eat(&Token::KwElse) {
+                    if self.at(&Token::KwIf) {
+                        vec![self.parse_stmt()]
+                    } else {
+                        self.parse_stmt_block()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let end = self.current_span().start;
+                Spanned::new(Stmt::If { condition, then_stmts, else_stmts }, Span { start, end })
+            }
+            Token::Ident(_) => self.parse_ident_stmt(),
+            _ => {
+                let span = self.current_span();
+                self.error(format!("expected statement, found {}", self.peek().node.describe()), span);
+                if !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+                    self.advance();
+                }
+                Spanned::new(
+                    Stmt::Assign {
+                        target: Spanned::new(LValue { base: VarRef(Spanned::new(String::new(), span)), fields: Vec::new() }, span),
+                        value: Spanned::new(Expr::None, span),
+                    },
+                    span,
+                )
+            }
+        }
+    }
+
+    /// Parse `a[.b...] = expr` or `[a[.b...].]method(args...)`.
+    fn parse_ident_stmt(&mut self) -> Spanned<Stmt> {
+        let start = self.current_span().start;
+        let first = self.expect_ident();
+        let mut segments = vec![first];
+        while self.eat(&Token::Dot) {
+            segments.push(self.expect_ident());
+        }
+        if self.at(&Token::LParen) {
+            let method_ident = segments.pop().expect("segments non-empty");
+            let receiver = if segments.is_empty() {
+                None
+            } else {
+                let recv_end = segments.last().unwrap().span.end;
+                let base = VarRef(segments.remove(0));
+                Some(Spanned::new(LValue { base, fields: segments }, Span { start, end: recv_end }))
+            };
+            let args = self.parse_call_args();
+            let end = self.current_span().start;
+            Spanned::new(
+                Stmt::Call { receiver, method: FuncRef(method_ident), args },
+                Span { start, end },
+            )
+        } else {
+            let lval_end = segments.last().unwrap().span.end;
+            let base = VarRef(segments.remove(0));
+            let target = Spanned::new(LValue { base, fields: segments }, Span { start, end: lval_end });
+            self.expect(&Token::Equals);
+            let value = self.parse_expr();
+            let end = self.current_span().start;
+            Spanned::new(Stmt::Assign { target, value }, Span { start, end })
+        }
     }
 
     // -----------------------------------------------------------------------
     // Function declaration:
-    //   fn <name>(<param>, ...) { <expr> }
+    //   fn <name>(<param> [: <Type>] [= <expr>], ...) [-> <Type>] { <expr> }
     // -----------------------------------------------------------------------
 
     pub(super) fn parse_function_decl(&mut self) -> FunctionDecl {
@@ -237,25 +1033,30 @@ impl Parser {
         let mut params = Vec::new();
         while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
             let _lp = self.pos;
-            params.push(self.expect_var_ref());
+            params.push(self.parse_field_decl());
             if !self.eat(&Token::Comma) {
                 break;
             }
             self.ensure_progress(_lp);
         }
         self.expect(&Token::RParen);
-        self.expect(&Token::LBrace);
-        let body = self.parse_expr();
-        self.expect(&Token::RBrace);
-        FunctionDecl { name, params, body }
+        let return_ty = if self.eat(&Token::Arrow) {
+            Some(self.parse_type_expr())
+        } else {
+            None
+        };
+        let body = self.parse_expr_block();
+        FunctionDecl { name, params, return_ty, body }
     }
 
     // -----------------------------------------------------------------------
     // Pattern declaration:
     //   pattern {
     //     root <tile>
-    //     state { ... }
-    //     color ( <expr>, <expr>, <expr>, <expr> )
+    //     [params { ... }]
+    //     [use <Scheme> [as <alias>] [{ <param> = <expr> ... }]]
+    //     [state { ... }]
+    //     color ( <expr>, <expr>, <expr>, <expr> ) | shade <alias> | shade { ... }
     //     rule <tile> { ... }  |  rule <tile> -> <tile>.<part> { ... }
     //   }
     // -----------------------------------------------------------------------
@@ -265,16 +1066,34 @@ impl Parser {
         self.expect(&Token::LBrace);
 
         let mut root: Option<TileRef> = None;
+        let mut warp: Option<Spanned<WarpCall>> = None;
+        let mut params: Option<Spanned<ParamsBlock>> = None;
+        let mut uses: Vec<Spanned<SchemeUse>> = Vec::new();
         let mut state: Option<Spanned<StateBlock>> = None;
-        let mut color: Option<Spanned<ColorExpr>> = None;
+        let mut shade: Option<Spanned<ShadeSpec>> = None;
         let mut rules = Vec::new();
 
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
             let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
             match self.peek().node.clone() {
                 Token::KwRoot => {
                     self.advance();
                     root = Some(self.expect_tile_ref());
+                }
+                Token::Ident(ref s) if s == "warp" => {
+                    warp = Some(self.parse_warp_call());
+                }
+                Token::KwParams => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let block = self.parse_params_block();
+                    let end = self.current_span().start;
+                    params = Some(Spanned::new(block, Span { start, end }));
+                }
+                Token::KwUse => {
+                    uses.push(self.parse_scheme_use());
                 }
                 Token::KwState => {
                     let start = self.current_span().start;
@@ -288,7 +1107,22 @@ impl Parser {
                     self.advance();
                     let ce = self.parse_color_expr();
                     let end = self.current_span().start;
-                    color = Some(Spanned::new(ce, Span { start, end }));
+                    let span = Span { start, end };
+                    shade = Some(Spanned::new(
+                        ShadeSpec::LegacyColor(Spanned::new(ce, span)),
+                        span,
+                    ));
+                }
+                Token::KwShade => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let spec = if self.at(&Token::LBrace) {
+                        ShadeSpec::Expr(self.parse_expr_block())
+                    } else {
+                        ShadeSpec::Scheme(self.expect_var_ref())
+                    };
+                    let end = self.current_span().start;
+                    shade = Some(Spanned::new(spec, Span { start, end }));
                 }
                 Token::KwRule => {
                     let start = self.current_span().start;
@@ -312,37 +1146,74 @@ impl Parser {
             self.error("pattern block missing `root`", dummy_span);
             TileRef(Spanned::new(String::new(), dummy_span))
         });
+        // `state` is optional in v2 when schemes provide state (defaults to empty).
         let state = state.unwrap_or_else(|| {
-            self.error("pattern block missing `state`", dummy_span);
             Spanned::new(StateBlock { vars: Vec::new() }, dummy_span)
         });
-        let color = color.unwrap_or_else(|| {
-            self.error("pattern block missing `color`", dummy_span);
+        let shade = shade.unwrap_or_else(|| {
+            self.error("pattern block missing `color` or `shade`", dummy_span);
             let err_expr = Spanned::new(Expr::None, dummy_span);
-            Spanned::new(ColorExpr {
-                r: err_expr.clone(), g: err_expr.clone(),
-                b: err_expr.clone(), a: err_expr,
-            }, dummy_span)
+            Spanned::new(
+                ShadeSpec::LegacyColor(Spanned::new(ColorExpr {
+                    r: err_expr.clone(), g: err_expr.clone(),
+                    b: err_expr.clone(), a: err_expr,
+                }, dummy_span)),
+                dummy_span,
+            )
         });
 
-        PatternDecl { root, state, color, rules }
+        PatternDecl { root, warp, params, uses, state, shade, rules }
     }
 
-    // state { <var> [= <expr>] ... }
+    // use <Scheme> [as <alias>] [{ <param> = <expr> ... }]
+    fn parse_scheme_use(&mut self) -> Spanned<SchemeUse> {
+        let start = self.current_span().start;
+        self.expect(&Token::KwUse);
+        let scheme = self.expect_type_ref();
+        let alias = if self.eat(&Token::KwAs) {
+            self.expect_var_ref()
+        } else {
+            VarRef(scheme.0.clone())
+        };
+        let mut param_overrides = Vec::new();
+        if self.eat(&Token::LBrace) {
+            while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+                let _lp = self.pos;
+                while self.eat(&Token::Semicolon) {}
+                if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
+                param_overrides.push(self.parse_state_update());
+                self.eat(&Token::Semicolon);
+                self.ensure_progress(_lp);
+            }
+            self.expect(&Token::RBrace);
+        }
+        let end = self.current_span().start;
+        Spanned::new(SchemeUse { scheme, alias, param_overrides }, Span { start, end })
+    }
+
+    // state { <var> [: <Type>] [= <expr>] ... }
     fn parse_state_block(&mut self) -> StateBlock {
         self.expect(&Token::LBrace);
         let mut vars = Vec::new();
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
             let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
             let start = self.current_span().start;
             let name = self.expect_var_ref();
+            let ty = if self.eat(&Token::Colon) {
+                Some(self.parse_type_expr())
+            } else {
+                None
+            };
             let initial = if self.eat(&Token::Equals) {
                 Some(self.parse_expr())
             } else {
                 None
             };
+            self.eat(&Token::Semicolon);
             let end = self.current_span().start;
-            vars.push(Spanned::new(StateVar { name, initial }, Span { start, end }));
+            vars.push(Spanned::new(StateVar { name, ty, initial }, Span { start, end }));
             self.ensure_progress(_lp);
         }
         self.expect(&Token::RBrace);
@@ -402,7 +1273,7 @@ impl Parser {
         let start = self.current_span().start;
         if self.at(&Token::KwIf) {
             self.advance();
-            let condition = self.parse_expr();
+            let condition = self.parse_expr_no_struct();
             self.expect(&Token::LBrace);
             let then_branch = self.parse_rule_body();
             self.expect(&Token::RBrace);
@@ -431,7 +1302,7 @@ impl Parser {
                 Substitution {
                     tile: TileRef(Spanned::new(String::new(), span)),
                     partition: PartitionRef(Spanned::new(String::new(), span)),
-                    updates: Vec::new(),
+                    stmts: Vec::new(),
                     child_injections: Vec::new(),
                     slot_orders: Vec::new(),
                 },
@@ -440,7 +1311,7 @@ impl Parser {
         }
     }
 
-    // -> <tile>.<partition> { <updates> <child_injections> <slot_orders> }
+    // -> <tile>.<partition> { <stmts> <child_injections> <slot_orders> }
     fn parse_substitution(&mut self) -> Spanned<Substitution> {
         let start = self.current_span().start;
         self.expect(&Token::Arrow);
@@ -449,12 +1320,14 @@ impl Parser {
         let partition = self.expect_partition_ref();
         self.expect(&Token::LBrace);
 
-        let mut updates = Vec::new();
+        let mut stmts = Vec::new();
         let mut child_injections = Vec::new();
         let mut slot_orders = Vec::new();
 
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
             let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
             match self.peek().node.clone() {
                 Token::KwChild => {
                     let ci = self.parse_child_injection();
@@ -464,10 +1337,9 @@ impl Parser {
                     let so = self.parse_slot_order();
                     slot_orders.push(so);
                 }
-                // state update: <var> = <expr>
-                Token::Ident(_) => {
-                    let upd = self.parse_state_update();
-                    updates.push(upd);
+                Token::Ident(_) | Token::KwLet | Token::KwIf => {
+                    stmts.push(self.parse_stmt());
+                    self.eat(&Token::Semicolon);
                 }
                 _ => {
                     let span = self.current_span();
@@ -482,7 +1354,7 @@ impl Parser {
         }
         self.expect(&Token::RBrace);
         let end = self.current_span().start;
-        Spanned::new(Substitution { tile, partition, updates, child_injections, slot_orders },
+        Spanned::new(Substitution { tile, partition, stmts, child_injections, slot_orders },
             Span { start, end })
     }
 
@@ -496,12 +1368,8 @@ impl Parser {
         Spanned::new(StateUpdate { var, value }, Span { start, end })
     }
 
-    // child (<name> | <index>) { [<update> ...] [alignment = <expr>] }
-    fn parse_child_injection(&mut self) -> Spanned<ChildInjection> {
-        let start = self.current_span().start;
-        self.expect(&Token::KwChild);
-
-        let child = match self.peek().node.clone() {
+    fn parse_child_ref(&mut self) -> Spanned<ChildRef> {
+        match self.peek().node.clone() {
             Token::Int(n) => {
                 let span = self.current_span();
                 self.advance();
@@ -517,49 +1385,70 @@ impl Parser {
                 self.error(format!("expected child name or index, found {}", self.peek().node.describe()), span);
                 Spanned::new(ChildRef::Index(0), span)
             }
+        }
+    }
+
+    fn parse_child_ref_list(&mut self) -> Vec<Spanned<ChildRef>> {
+        let mut refs = vec![self.parse_child_ref()];
+        while self.eat(&Token::Comma) {
+            if self.at(&Token::LBrace) || self.at(&Token::Eof) { break; }
+            refs.push(self.parse_child_ref());
+        }
+        refs
+    }
+
+    // child (* | !<ref>,... | <ref>,...) { [<stmt> ...] [alignment = <expr>] [tile = <expr>] }
+    fn parse_child_injection(&mut self) -> Spanned<ChildInjection> {
+        let start = self.current_span().start;
+        self.expect(&Token::KwChild);
+
+        let sel_start = self.current_span().start;
+        let sel_node = if self.eat(&Token::Star) {
+            ChildSelector::All
+        } else if self.eat(&Token::Bang) {
+            ChildSelector::Except(self.parse_child_ref_list())
+        } else {
+            ChildSelector::List(self.parse_child_ref_list())
         };
+        let sel_end = self.current_span().start;
+        let selector = Spanned::new(sel_node, Span { start: sel_start, end: sel_end });
 
         self.expect(&Token::LBrace);
-        let mut updates = Vec::new();
+        let mut stmts = Vec::new();
         let mut alignment = None;
         let mut tile_override = None;
+        let mut warp = None;
 
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
             let _lp = self.pos;
+            while self.eat(&Token::Semicolon) {}
+            if self.at(&Token::RBrace) || self.at(&Token::Eof) { break; }
             match self.peek().node.clone() {
                 Token::KwAlignment => {
-                    let start = self.current_span().start;
+                    let astart = self.current_span().start;
                     self.advance();
                     self.expect(&Token::Equals);
                     let expr = self.parse_expr();
-                    let end = self.current_span().start;
-                    alignment = Some(Spanned::new(expr.node, Span { start, end }));
+                    let aend = self.current_span().start;
+                    alignment = Some(Spanned::new(expr.node, Span { start: astart, end: aend }));
+                    self.eat(&Token::Semicolon);
                 }
                 // `tile = <expr>` — §7.3.4 tile-type injection
-                Token::Ident(ref s) if s == "tile" => {
-                    let start = self.current_span().start;
-                    self.advance(); // consume 'tile'
-                    if self.at(&Token::Equals) {
-                        self.advance(); // consume '='
-                        let expr = self.parse_expr();
-                        let end = self.current_span().start;
-                        tile_override = Some(Spanned::new(expr.node, Span { start, end }));
-                    } else {
-                        // Not `tile = ...`; treat as a state variable update named 'tile'.
-                        self.expect(&Token::Equals);
-                        let value = self.parse_expr();
-                        let end = self.current_span().start;
-                        updates.push(Spanned::new(
-                            StateUpdate {
-                                var: VarRef(Spanned::new("tile".into(), Span { start, end })),
-                                value,
-                            },
-                            Span { start, end },
-                        ));
-                    }
+                Token::KwTile => {
+                    let tstart = self.current_span().start;
+                    self.advance();
+                    self.expect(&Token::Equals);
+                    let expr = self.parse_expr();
+                    let tend = self.current_span().start;
+                    tile_override = Some(Spanned::new(expr.node, Span { start: tstart, end: tend }));
+                    self.eat(&Token::Semicolon);
                 }
-                Token::Ident(_) => {
-                    updates.push(self.parse_state_update());
+                Token::Ident(ref s) if s == "warp" && matches!(self.peek2().node, Token::Ident(_)) => {
+                    warp = Some(self.parse_warp_call());
+                }
+                Token::Ident(_) | Token::KwLet | Token::KwIf => {
+                    stmts.push(self.parse_stmt());
+                    self.eat(&Token::Semicolon);
                 }
                 _ => {
                     let span = self.current_span();
@@ -571,7 +1460,7 @@ impl Parser {
         }
         self.expect(&Token::RBrace);
         let end = self.current_span().start;
-        Spanned::new(ChildInjection { child, updates, alignment, tile_override }, Span { start, end })
+        Spanned::new(ChildInjection { selector, stmts, alignment, tile_override, warp }, Span { start, end })
     }
 
     // slot_order [<tile> | <tile>.class] = <expr>
@@ -598,5 +1487,13 @@ impl Parser {
         let value = self.parse_expr();
         let end = self.current_span().start;
         Spanned::new(SlotOrder { target, value }, Span { start, end })
+    }
+}
+
+fn geom_scalar_as_literal(gs: &GeomScalar) -> Option<f64> {
+    match gs {
+        GeomScalar::Number(v) => Some(*v),
+        GeomScalar::Neg(inner) => geom_scalar_as_literal(inner).map(|v| -v),
+        _ => None,
     }
 }

@@ -1,7 +1,7 @@
 /// Evaluator: expand a normalized pattern into a flat list of colored polygons.
 
 use std::collections::HashMap;
-use crate::ast::{Expr, Item, Spanned};
+use crate::ast::{FunctionDecl, Item, SchemeDecl, StructDecl};
 use crate::normalizer::{NormalizedFile, geom::Point2};
 
 pub mod expr;
@@ -41,21 +41,38 @@ pub struct EvalConfig {
 pub enum Value {
     Float(f64),
     Bool(bool),
+    Vec2([f64; 2]),
+    Vec3([f64; 3]),
+    Vec4([f64; 4]),
+    Color([f64; 4]),
     Perm(Vec<u32>),
     GroupElem { group: String, element: String },
     /// Ordered list — elements are `Option<Value>` so `none` may appear inline.
     List(Vec<Option<Value>>),
+    /// Value struct instance.
+    Struct {
+        ty: String,
+        fields: HashMap<String, Option<Value>>,
+    },
+    /// Instantiated `scheme` carrying immutable params and per-tile state.
+    Scheme {
+        ty: String,
+        params: HashMap<String, Option<Value>>,
+        state: HashMap<String, Option<Value>>,
+    },
+}
+
+/// Collected declarations available to expression & statement evaluation.
+pub struct DeclTables {
+    pub functions: HashMap<String, FunctionDecl>,
+    pub structs: HashMap<String, StructDecl>,
+    pub schemes: HashMap<String, SchemeDecl>,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 /// Evaluate a normalized pattern and return all leaf tiles.
-///
-/// The root tile is placed with identity transform (its canonical polygon is
-/// in world space as-is).  Callers that want a different world-space placement
-/// should transform the output polygons afterward.
 pub fn evaluate(nf: &NormalizedFile, cfg: &EvalConfig) -> RenderTree {
-    // Find the pattern declaration.
     let pattern = match nf.file.items.iter().find_map(|i| {
         if let Item::Pattern(p) = &i.node { Some(p) } else { None }
     }) {
@@ -63,36 +80,11 @@ pub fn evaluate(nf: &NormalizedFile, cfg: &EvalConfig) -> RenderTree {
         None => return RenderTree { tiles: vec![] },
     };
 
+    let tables = build_decl_tables(nf);
     let root_tile = pattern.root.0.node.clone();
+    let initial_state = eval::init_pattern_state(pattern, &tables);
 
-    // Build the initial state: variables with initial values set, others None.
-    let mut initial_state: HashMap<String, Option<Value>> = HashMap::new();
-    for sv in &pattern.state.node.vars {
-        let val = sv.node.initial.as_ref().and_then(|init| {
-            let ctx = expr::EvalContext {
-                state: &HashMap::new(),
-                pos: [0.0, 0.0],
-                scale: 1.0,
-                orientation: 0.0,
-                shear: 0.0,
-                stretch: 1.0,
-                depth: 0,
-                random: 0.0,
-                child_index: None,
-                child_orientation: None,
-                functions: &HashMap::new(),
-            };
-            expr::eval(&init.node, &ctx)
-        });
-        initial_state.insert(sv.node.name.0.node.clone(), val);
-    }
-
-    // Build function table.
-    let functions = build_function_table(nf);
-
-    // Start with identity transform.
     let identity = crate::normalizer::geom::IDENTITY_TRANSFORM;
-
     let mut tiles = Vec::new();
     eval::expand(
         &root_tile,
@@ -101,24 +93,24 @@ pub fn evaluate(nf: &NormalizedFile, cfg: &EvalConfig) -> RenderTree {
         0,
         nf,
         cfg,
-        &functions,
+        &tables,
         &mut tiles,
     );
 
     RenderTree { tiles }
 }
 
-fn build_function_table(
-    nf: &NormalizedFile,
-) -> HashMap<String, (Vec<String>, Spanned<Expr>)> {
-    let mut map = HashMap::new();
+fn build_decl_tables(nf: &NormalizedFile) -> DeclTables {
+    let mut functions = HashMap::new();
+    let mut structs = HashMap::new();
+    let mut schemes = HashMap::new();
     for item in &nf.file.items {
-        if let Item::Function(f) = &item.node {
-            let params: Vec<String> = f.params.iter()
-                .map(|p| p.0.node.clone())
-                .collect();
-            map.insert(f.name.0.node.clone(), (params, f.body.clone()));
+        match &item.node {
+            Item::Function(f) => { functions.insert(f.name.0.node.clone(), f.clone()); }
+            Item::Struct(s)   => { structs.insert(s.name.0.node.clone(), s.clone()); }
+            Item::Scheme(s)   => { schemes.insert(s.name.0.node.clone(), s.clone()); }
+            _ => {}
         }
     }
-    map
+    DeclTables { functions, structs, schemes }
 }

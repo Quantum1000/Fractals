@@ -18,10 +18,14 @@ Tile.partition:     tile_name.partition_name        # partition declarations
 Tile.class:         tile_name.class                 # affine-class reference
 Group.element:      group_name.element_name         # group-element literals
 Child.field:        child.field                     # geometric child access
+Field / method:     expr.field, expr.method(...)    # vector, struct, scheme access
+Range bounds:       lo..hi                          # inclusive UI range hint
+Statement sep:      ;                               # optional between statements
 Numbers:            standard float / integer literals
 ```
 
-Whitespace is non-significant except as a token separator.
+Whitespace is non-significant except as a token separator. Semicolons (`;`)
+are optional between statements so multiple statements may appear on one line.
 
 ---
 
@@ -31,11 +35,14 @@ A file contains zero or more items in any order:
 
 1. `tile` — declare a tile shape
 2. `partition` — declare a subdivision of a tile (or tile class)
-3. `fn` — declare a pure helper function
-4. `pattern` — declare the root state machine (at most one per file)
+3. `struct` — declare a pure value type with fields and methods
+4. `scheme` — declare a reusable state/shading abstraction (`params`, `state`, `on_split`, methods, `shade`)
+5. `fn` — declare a pure helper function
+6. `pattern` — declare the root state machine (at most one per file)
 
-The normalizer sorts items into a canonical order on save (tile, partition,
-function, pattern). No semantic data is written back into the source.
+The normalizer sorts items into a canonical order on save (`tile`, `partition`,
+`struct`, `scheme`, `fn`, `pattern`). No semantic data is written back into
+the source.
 
 ---
 
@@ -279,20 +286,24 @@ disallowed unless explicitly noted.
 
 ### 5.1 Scopes
 
-| Scope                | Identifiers introduced                  | Parent                   |
-|----------------------|-----------------------------------------|--------------------------|
-| **File**             | tile, partition, function, pattern      | —                        |
-| **Tile**             | (none — `canonical`, `sides`, etc. are keywords) | File             |
-| **Partition**        | edge / interior vertex names; child names | File                   |
-| **Pattern**          | state variable names                    | File                     |
-| **Function**         | parameter names                         | File                     |
-| **Rule body**        | (none — assigns to inherited state)     | Pattern                  |
-| **Substitution body**| (none — assigns to inherited state)     | Rule body                |
-| **Child injection**  | (none — assigns to inherited state)     | Substitution body        |
+| Scope                | Identifiers introduced                         | Parent                   |
+|----------------------|------------------------------------------------|--------------------------|
+| **File**             | tile, partition, struct, scheme, function, pattern | —                    |
+| **Tile**             | (none — `canonical`, `sides`, etc. are keywords) | File                   |
+| **Partition**        | edge / interior vertex names; child names      | File                     |
+| **Struct**           | field names, method names                      | File                     |
+| **Scheme**           | param names, state variable names, method names| File                     |
+| **Pattern**          | param names, `use` aliases, state variable names| File                    |
+| **Function / Method**| parameter names, local `let` bindings          | File / Struct / Scheme   |
+| **Rule body**        | (none — assigns to inherited state)            | Pattern                  |
+| **Substitution body**| local `let` bindings                           | Rule body                |
+| **Child injection**  | local `let` bindings                           | Substitution body        |
 
-State variables introduced in `pattern.state { … }` are visible inside
-every rule, substitution, and child injection. Function parameters are
-visible only inside the function body.
+Pattern `params`, `use` aliases, and `state` variables are visible inside every
+rule, substitution, child injection, and inline `shade` block. Inside a `struct`
+or `scheme` method, that type's own fields/params/state are directly in scope.
+`let` bindings are scoped to their enclosing block and do not persist into tile
+state.
 
 ### 5.2 Duplicate-Name Rules
 
@@ -302,48 +313,149 @@ The normalizer rejects:
 - Two `partition` declarations with the same `tile_name.partition_name`
   pair (`DuplicatePartition`). Class-headed partitions
   (`tile_name.class.partition_name`) live in the same key space.
+- Two `struct` declarations with the same name (`DuplicateStruct`).
+- Two `scheme` declarations with the same name (`DuplicateScheme`).
+- Two fields/params/state vars with the same name in a `struct` or `scheme`
+  (`DuplicateField`).
+- Two methods with the same name in a `struct` or `scheme` (`DuplicateMethod`).
 - Two `fn` declarations with the same name (`DuplicateFunction`).
 - More than one `pattern` block (`DuplicatePattern`).
 - Two edge/interior/child names within a partition body
   (`DuplicateVertex`).
-- Two parameters with the same name within a function
+- Two parameters with the same name within a function or method
   (`DuplicateParameter`).
-- Two state variables with the same name in the pattern's `state` block
-  (`DuplicateState`).
+- Two names colliding across `params`, `use` aliases, and `state` within a
+  `pattern` (`DuplicateState`).
 - A `tile` declaration with no corresponding `partition`
   (`TileWithoutPartition`). See §3.1.
 
 ### 5.3 Cross-Scope Shadowing
 
-Tile names, partition keys, function names, and state-variable names
-live in distinct namespaces and never conflict with each other. (E.g.
-a tile named `factor` does not collide with a state variable named
-`factor`.) Within a function, parameter names shadow nothing because
-no other names are in scope inside the function body.
+Tile names, partition keys, struct/scheme type names, function names, and
+variable names live in distinct namespaces and do not conflict with each other.
+(E.g. a tile named `factor` does not collide with a state variable named
+`factor`.) Within a function body, parameters see no outer state; within a
+method body, parameters may reference the enclosing struct/scheme's fields and
+state.
 
 ### 5.4 Reference Resolution
 
 Inside an expression, a bare identifier resolves in this order:
 
-1. Local parameters (inside a function).
-2. State variables of the enclosing `pattern`.
-3. Tile names (yielding a `tile_ref` value, §10).
+1. Local `let` bindings and function/method parameters.
+2. Enclosing `struct` fields or `scheme` `params`/`state` (inside a method, `on_split`, or `shade`).
+3. Enclosing `pattern` `params`, `use` aliases, and `state` variables.
+4. Tile names (yielding a `tile_ref` value, §10).
 
-A reference that does not resolve produces `UnknownIdentifier`.
+A reference that does not resolve in a checked context produces `UnknownVariable`
+(or `InvalidGroupElement` for dotted literals like `x4.r90`).
 
 ---
 
-## 6. Functions
+## 6. Functions, Structs, and Schemes
+
+### 6.1 Functions (`fn`)
 
 ```frac
-fn blend(val, target, factor) {
-    lerp(val, target, factor)
+fn blend(val: float, target: float, factor: float(0..1) = 0.5) -> float {
+    let diff = target - val
+    val + diff * factor
 }
 ```
 
-Pure expression functions: parameters in, value out. No statements, no
-control flow outside expression `if/else`, no recursion. The normalizer
-verifies the function call graph is acyclic.
+Pure expression functions: parameters in, value out. Type annotations, default
+parameter values, return type annotations (`-> Type`), and leading `let`
+bindings inside the body are all optional (untyped functions remain generic and
+are checked per call-site signature). Call sites may pass positional or named
+arguments (`blend(a, b, factor = 0.25)`). No recursion; the normalizer verifies
+the function call graph is acyclic (`RecursiveFunction`).
+
+### 6.2 Structs (`struct`)
+
+```frac
+struct Interval {
+    lo: float = 0.0
+    hi: float = 1.0
+
+    mut fn step_in(t: float(0..1) = 0.5) {
+        hi = lerp(lo, hi, t)
+    }
+
+    mut fn split(flip: bool, t: float(0..1) = 0.5) {
+        if flip { step_out(t) } else { step_in(t) }
+    }
+
+    fn mid() -> float {
+        (lo + hi) * 0.5
+    }
+}
+```
+
+A `struct` is a **pure value type** (copy-on-branch, no inheritance, no heap
+identity or aliasing):
+
+- **Fields**: `name [: Type] [= default]`. Struct fields may themselves have
+  other `struct` types, provided containment is acyclic (`CyclicStruct`).
+- **Default construction**: declaring `u: Interval` in a `state` block without
+  `= ...` automatically constructs `Interval` from its field defaults.
+- **Struct literals**: `Interval { lo = 0.0, hi = 0.5 }` (omitted fields use
+  their defaults).
+- **Pure methods (`fn`)**: return an expression (with optional `let`s). Callable
+  in expression position (`u.mid()`); cannot mutate fields.
+- **Mutating methods (`mut fn`)**: execute a sequence of statements (§7.5.3)
+  mutating the receiver's fields in place (`u.step_in(0.3)`). Callable only in
+  statement position; calling a `mut fn` in an expression or a pure `fn` as a
+  statement produces `MutabilityMismatch`. Inside a `mut fn`, bare calls like
+  `step_in(t)` invoke sibling `mut fn`s on the same receiver.
+
+### 6.3 Schemes (`scheme`)
+
+```frac
+scheme BilinearPalette {
+    params {
+        out_spiral: color = rgb(0.7, 0.5, 0.0)
+        in_spiral:  color = rgb(1.0, 1.0, 1.0)
+        out_edge:   color = rgb(0.0, 0.2, 0.8)
+        in_edge:    color = rgb(0.0, 0.0, 0.2)
+    }
+
+    state {
+        spiral: Interval
+        in:     Interval
+    }
+
+    # Optional hook executed automatically before child rules on every split:
+    # on_split { ... }
+
+    # Pure (`fn`) and mutating (`mut fn`) methods operate on params + state.
+
+    shade {
+        let s = spiral.mid()
+        let t = in.mid()
+        rgba(lerp(lerp(out_spiral, in_spiral, s), lerp(out_edge, in_edge, s), t), 1.0)
+    }
+}
+```
+
+A `scheme` packages a reusable fractal state & shading abstraction with two
+distinct lifetimes:
+
+- **`params { ... }`** *(optional)* — immutable, pattern-wide uniforms (never
+  copied per tile; assignable only as overrides in `use`). Attempting to assign
+  to a `param` in a method, `on_split`, or rule is rejected with
+  `ImmutableParam`. Type and range annotations (`color`, `float(0..1)`, `bool`)
+  expose typed controls to UI tooling.
+- **`state { ... }`** *(optional)* — per-tile evolving state (may include
+  `struct` fields like `spiral: Interval`). Initializers may reference the
+  scheme's `params` and earlier `state` variables.
+- **`on_split { ... }`** *(optional)* — statement block executed automatically
+  at the start of every substitution on every active scheme instance, before the
+  rule's own tile-level statements and child blocks.
+- **Methods (`fn` / `mut fn`)** — pure helpers and mutating operations that
+  rules invoke on the scheme instance (e.g. `blend.mix(rgb(0.5, 0.5, 0.5))`).
+- **`shade { ... }`** *(optional)* — expression block returning a non-nullable
+  `color` or `vec4`, evaluated for leaf tiles (compiled to a GPU shader when
+  hardware-accelerated).
 
 ---
 
@@ -351,84 +463,147 @@ verifies the function call graph is acyclic.
 
 ```frac
 pattern {
-    root quad
+    root gold_rect
 
-    state {
-        r      = 0.0
-        g      = 0.0
-        b      = 0.0
-        target = 1.0
-        decay  = 0.6
-        # alignment_seed       # no initializer → none on the root
+    params { ... }                           # optional pattern-level uniforms
+    use BilinearPalette as pal {             # optional scheme instantiations
+        out_spiral = rgb(0.7, 0.5, 0.0)
     }
+    state { ... }                            # optional local per-tile state
 
-    color (r, g, b, 1)
+    shade pal                                # or `shade { ... }` or legacy `color (r, g, b, a)`
 
-    rule quad { … }
-    rule tri  { … }
+    rule gold_rect -> gold_rect.gold_split { … }
 }
 ```
 
-### 7.1 State
+### 7.1 Params (`params`)
 
-Every state variable is `Option<T>` where T ∈ {`float`, `group_elem`,
-`perm`, `tile_ref`}. Declared values seed the root; undeclared
-variables start as `none`. Children inherit by default.
+Optional pattern-level immutable uniforms (`name [: Type] = expr`). Like scheme
+`params`, they are constant across the entire tree, non-nullable, and cannot be
+mutated in rules (`ImmutableParam`).
 
-### 7.2 Color
+### 7.2 Scheme Instantiation (`use`)
 
-A single 4-tuple `(r, g, b, a)` evaluated per tile. If the typechecker
-proves nullability `yes` for this expression, the normalizer rejects
-the file (`NullableColor`).
+```frac
+use SchemeName [as alias] [{
+    param_name = expr
+}]
+```
 
-### 7.3 Rules
+Instantiates a declared `scheme` under `alias` (defaulting to `SchemeName` if
+`as alias` is omitted). Any listed `param_name = expr` overrides the scheme's
+default `param` value; unknown names produce `UnknownParam`. Multiple schemes
+may be instantiated side by side in the same `pattern`.
 
-#### 7.3.1 Heading
+### 7.3 State (`state`)
+
+```frac
+state {
+    r      = 0.0            # inferred float, non-nullable
+    u:       Interval       # default-constructed struct, non-nullable
+    tag:     float?         # explicitly nullable (starts as `none`)
+    legacy                  # untyped without initializer → `none` at root
+}
+```
+
+The `state` block is optional when all state lives inside `use`d schemes.
+Variables declared with an initializer (or a non-nullable `struct` type) are
+non-nullable; variables without an initializer (other than default-constructed
+structs) or annotated with `?` are nullable (`Option<T>`). Children inherit all
+state (including scheme instances) by value.
+
+### 7.4 Shade and Legacy Color (`shade` / `color`)
+
+Every `pattern` must specify how leaf tiles produce an RGBA color using one of
+three forms:
+
+1. **`shade alias`** — delegates directly to a `use`d scheme's `shade` block
+   (rejected with `MissingShade` if that scheme defines no `shade`).
+2. **`shade { ... }`** — inline expression block (with optional `let`s) returning
+   a non-nullable `color` or `vec4`. May read pattern `params`, `state`, scheme
+   members/pure methods, geometric inputs, and tile-local `local` (`vec2`).
+3. **`color (r, g, b, a)`** *(v1 legacy form)* — four non-nullable `float`
+   expressions. Fully supported for backward compatibility.
+
+If the typechecker proves nullability `yes` for any shade/color result, the
+normalizer rejects the file (`NullableColor`).
+
+### 7.5 Rules
+
+#### 7.5.1 Heading
 
 ```frac
 rule quad           { … }        # specific tile
 rule quad.class     { … }        # entire affine class
+rule quad -> quad.split { … }    # shorthand for single substitution
 ```
 
-A class-level rule applies to every tile in the class, used as a
-fallback when no tile-specific rule exists. Two rules with overlapping
-applicability (e.g. a tile rule plus its class rule) is allowed:
-the tile-specific rule wins.
+A class-level rule applies to every tile in the class, used as a fallback when
+no tile-specific rule exists. Two rules with overlapping applicability (e.g. a
+tile rule plus its class rule) are allowed: the tile-specific rule wins.
 
-#### 7.3.2 Body
+#### 7.5.2 Body
 
-A rule body must terminate in a substitution `-> tile.partition { … }`
-or `-> tile.class.partition { … }`. Decision trees with `if/else` are
-permitted around substitutions.
+A rule body must terminate in a substitution `-> tile.partition { … }` or
+`-> tile.class.partition { … }`. Decision trees with `if/else` are permitted
+around substitutions.
 
-#### 7.3.3 Substitution Block
+#### 7.5.3 Substitution Block & Statements
 
 ```frac
--> quad.quad_split {
-    decay = decay * 0.9             # tile-level update
+-> cut_tri.cut_more {
+    # Optional tile-level statements (run after scheme `on_split` hooks):
+    # let k = 0.5
+    # blend.decay_step()
 
-    child 0 {
-        target = factor * decay
-        alignment = d3.r120
-    }
-    child top_right { r = lerp(r, 0.6, target) }
-    # …
+    child corner, inner       { pal.in.step_out(0.2); alignment = d3.r120 }
+    child left_cut, right_cut { pal.in.step_in(0.9) }
+    child left_cut            { pal.spiral.step_in(0.5) }
+    child right_cut           { pal.spiral.step_out(0.5) }
 }
 ```
 
-State updates run sequentially within each block. Per-child blocks
-observe already-updated tile-level variables.
+Four statement forms are permitted in `mut fn`, `on_split`, substitution
+tile-level blocks, and `child` blocks:
 
-#### 7.3.4 Child Injections
+- **`let name = expr`** — block-scoped immutable local binding.
+- **`lvalue = expr`** — assignment to a state variable or nested mutable field
+  (e.g. `r = ...`, `pal.depth_r = ...`, `pal.u.lo = ...`, `v.x = ...`).
+- **`[lvalue.]method(args...)`** — mutating method (`mut fn`) call on a struct
+  or scheme (or on `self` inside a `mut fn`/`on_split`). Supports positional
+  and named arguments (`rate = 0.1`).
+- **`if cond { stmts } [else [if ...] { stmts }]`** — statement-level
+  conditional.
 
-Inside a child block, the author may assign to inherited state
-variables and to four special slots:
+Execution order on each substitution:
 
-| Field                 | Type           | Effect                                              |
-|-----------------------|----------------|-----------------------------------------------------|
-| *(state var)*         | matches state  | Override that variable for this child               |
-| `alignment`           | `group_elem`   | Override the child's affine orientation (§9.4)      |
-| `tile`                | `tile_ref`     | Override the child's tile type (must be in class)   |
+1. Every `use`d scheme's `on_split` block runs (in `use` declaration order).
+2. Tile-level statements in the substitution block run sequentially.
+3. For each child, inherited state is copied and **every matching `child` block**
+   executes sequentially in source order.
+
+#### 7.5.4 Child Selectors & Injections
+
+Each `child` block targets an arbitrary subset of canonical children:
+
+| Selector form               | Targets                                           |
+|-----------------------------|---------------------------------------------------|
+| `child name` / `child N`    | A single child by author name or canonical index  |
+| `child a, b, 2`             | Explicit comma-separated subset of children       |
+| `child *`                   | All children of the partition                     |
+| `child !c` / `child !a, b`  | Complement — every child *except* those listed    |
+
+Multiple `child` blocks may match the same child; their statements compose
+sequentially in source order (and if multiple matching blocks set `alignment` or
+`tile`, the last one wins).
+
+Inside a `child` block, alongside statements, authors may set two special slots:
+
+| Field         | Type         | Effect                                            |
+|---------------|--------------|---------------------------------------------------|
+| `alignment`   | `group_elem` | Override the child's affine orientation (§9.4)    |
+| `tile`        | `tile_ref`   | Override the child's tile type (must be in class) |
 
 The `tile` override allows static or expression-driven tile selection:
 
@@ -437,14 +612,9 @@ child 0 { tile = if depth < 3 { quad } else { rhombus } }
 ```
 
 The chosen tile must be in the slot's affine class (otherwise
-`TileClassMismatch`). A `tile_ref` literal is a bare tile name in
-expression position.
-
-Indexing inside child blocks (`child N` or `child name`) is the
-**canonical pre-permutation** index (§4.5) — the slot order defined by
-the partition, before any `slot_order` rearrangement. Injections bind to
-the *tile* at that canonical position, so when `slot_order` moves the
-tile to a different geometric slot, its injected state moves with it.
+`TileClassMismatch`). Indexing in `child` selectors is the **canonical
+pre-permutation** index (§4.5) — injections bind to the tile at that canonical
+position before `slot_order` moves it to its geometric slot.
 
 ---
 
@@ -611,55 +781,65 @@ it.
 
 ### 10.1 Types
 
-- `float`
+- `float` (optionally annotated with UI slider range `float(lo..hi)`)
 - `bool`
+- `vec2`, `vec3`, `vec4` — fixed-width GPU-native float vectors
+- `color` — semantic 4-component RGBA color (interoperable with `vec4`; UI renders a color picker)
 - `group_elem(G)` — bound to a specific symmetry group `G`
 - `perm(n)` — a permutation of `n` elements
 - `tile_ref` — a tile-type identifier
 - `list(T)` — ordered, variable-length sequence of values of type `T` (§10.5)
+- *User-defined `struct` types* (§6.2) and *instantiated `scheme` types* (§6.3)
 
-All types are wrapped in `Option<T>` for nullability. A `list(T)` is
-itself nullable; its elements are `T` and may individually be `none`
-only if `T` is itself a nullable type.
+Any type may be marked nullable with `?` (e.g. `float?`). Initialized typed
+variables and `params` are non-nullable; uninitialized variables (except
+default-constructed `struct`s) start as `none`.
 
-### 10.2 Literals
+### 10.2 Literals & Constructors
 
-`0`, `1.5`, `true`, `false`, `none`, group literals (§9.1), permutation
-literals (§9.2), tile-name literals (any bare tile identifier in
-expression position evaluates to a `tile_ref`), and list literals
-(§10.5).
+- Scalars & logic: `0`, `1.5`, `true`, `false`, `none`
+- Vectors & colors: `vec2(x, y)`, `vec3(x, y, z)`, `vec4(x, y, z, w)`,
+  `rgb(r, g, b)` (sets alpha `1.0`), `rgba(r, g, b, a)`, `rgba(c, a)` (replaces
+  alpha on a `color`, `vec3`, or `vec4`)
+- Struct literals: `Interval { lo = 0.0, hi = 0.5 }` (omitted fields use defaults)
+- Expression blocks: `{ let a = expr; result_expr }` (inside `fn`, `shade`, and `if/else`)
+- Domain literals: group literals (§9.1), permutation literals (§9.2), tile-name
+  literals, and list literals (§10.5)
 
-### 10.3 Reads
+### 10.3 Reads & Member Access
 
-| Identifier                     | Type        | Notes                                  |
+| Form                           | Type        | Notes                                  |
 |--------------------------------|-------------|----------------------------------------|
 | *(variable name)*              | depends     | Resolves per §5.4                      |
-| `pos_x`, `pos_y`               | float       | Tile centroid in world space           |
-| `scale`                        | float       | Tile scale relative to root            |
-| `orientation`                  | float       | Degrees; first basis vector            |
-| `shear`, `stretch`             | float       | Affine distortion of this tile         |
-| `depth`                        | float       | Substitution depth (root = 0)          |
-| `random`                       | float       | Deterministic per-tile noise           |
+| `pos.x`, `pos.y`               | `float`     | Tile centroid in world space           |
+| `local` (`local.x`, `local.y`) | `vec2`      | Tile-local canonical coordinates (`shade`) |
+| `scale`                        | `float`     | Tile scale relative to root            |
+| `orientation`                  | `float`     | Degrees; first basis vector            |
+| `shear`, `stretch`             | `float`     | Affine distortion of this tile         |
+| `depth`                        | `float`     | Substitution depth (root = 0)          |
+| `random`                       | `float`     | Deterministic per-tile noise           |
 | `child.canonical_orientation`  | `group_elem`| Inside child block / tile-level update |
-| `child.index`                  | float       | Inside child block: canonical index    |
+| `child.index`                  | `float`     | Inside child block: canonical index    |
+| `v.x/.y/.z/.w`, `v.r/.g/.b/.a`, `v.lo/.hi` | `float` | Vector / color / interval component access |
+| `s.field`, `s.method(args...)` | depends     | Struct / scheme field read or pure method call |
 
 ### 10.4 Operators and Built-ins
 
-- **Arithmetic**: `+ - * / -x`
+- **Arithmetic**: `+ - * / -x` (scalar, componentwise vector/color, and vector–scalar broadcast)
 - **Comparison**: `< > <= >= == !=`
 - **Logic**: `&& || !`
 - **Null coalescing**: `x ? default`
 - **Conditional**: `if cond { e1 } else { e2 }`
-- **Math**: `sin cos exp sqrt abs log`
-- **Interpolation**: `lerp(a, b, t)` = `a + (b − a) · t`
-- **Clamp**: `clamp(x, lo, hi)`
+- **Math**: `sin cos exp sqrt abs log` (scalar or componentwise vector)
+- **Vector / curve math**: `length(v)`, `dot(a, b)`, `min(a, b)`, `max(a, b)`, `smoothstep(e0, e1, x)`
+- **Interpolation**: `lerp(a, b, t)` = `a + (b − a) · t` (scalar, vector, or color)
+- **Clamp**: `clamp(x, lo, hi)` (scalar, vector, or color)
 - **Group / perm**: `compose(a, b)`, `inverse(a)`
-- **User functions**: by name
+- **User functions & pure methods**: positional or named arguments (`f(a, t = 0.5)`)
 - **List**: see §10.5
 
-`none` propagates through arithmetic and group operations; the
-typechecker computes nullability so the LSP can warn and the color
-check can error.
+`none` propagates through arithmetic, vector, and group operations; the
+typechecker tracks nullability and rejects nullable `shade`/`color` outputs.
 
 ### 10.5 Lists
 
@@ -743,17 +923,20 @@ In order:
 4. **Symmetry inference and validation** (§3.2).
 5. **Partition topology**: planar graph, face enumeration, affine
    matching (§4.3), record anchor vertex and affine transform.
-6. **Acyclicity check** for `fn` definitions.
-7. **Type and nullability check** for every expression; reject
-   `NullableColor` failures.
-8. **Group ↔ permutation tables** (§9.4).
+6. **Acyclicity checks** for `fn` call graphs (`RecursiveFunction`) and
+   `struct` field containment (`CyclicStruct`).
+7. **Group ↔ permutation tables** (§9.4).
+8. **Type, mutability, and nullability check** for every `struct`, `scheme`,
+   `fn`, and `pattern`; reject `NullableColor`, `ImmutableParam`, and
+   `MutabilityMismatch` failures.
 9. **`slot_order` validation** (§8.4).
-10. **Canonicalize** source. Tiles are sorted by ascending vertex count
-    (`sides`), then grouped by equal affine invariants (tiles in the same
-    class become contiguous in the rewritten source). Within a group the
-    tie-break is source-declaration order. Partitions, functions, and
-    the `pattern` block follow tiles. Coordinates are rounded; whitespace
-    is reformatted. No semantic data is added to the source.
+10. **Canonicalize** source (`tile`, `partition`, `struct`, `scheme`, `fn`,
+    `pattern`). Coordinates are rounded; whitespace is reformatted. No semantic
+    data is added to the source.
+11. **Stage analysis** (§12): extract `NormalizedStruct` / `NormalizedScheme`
+    signatures and `PatternInterface` (classifying explicit `params` and
+    unmutated v1 `state` vars into `GpuOnly`, `AttributeOnly`, or `Structural`,
+    detecting `uses_local`, and computing minimal `leaf_channels` for `shade`).
 
 The pipeline runs to completion; the normalizer returns the collected
 error batch rather than short-circuiting at the first error.
@@ -764,10 +947,13 @@ error batch rather than short-circuiting at the first error.
 
 ```rust
 NormalizedFile {
-    file:           File,                              // canonicalized AST
-    tiles:          HashMap<String, NormalizedTile>,
-    partitions:     HashMap<(String, String), NormalizedPartition>,
-    function_order: Vec<String>,                       // callees before callers
+    file:              File,                              // canonicalized AST
+    tiles:             HashMap<String, NormalizedTile>,
+    partitions:        HashMap<(String, String), NormalizedPartition>,
+    function_order:    Vec<String>,                       // callees before callers
+    structs:           HashMap<String, NormalizedStruct>,
+    schemes:           HashMap<String, NormalizedScheme>,
+    pattern_interface: Option<PatternInterface>,
 }
 
 NormalizedTile {
@@ -779,14 +965,20 @@ NormalizedTile {
 NormalizedPartition { children: Vec<ChildInfo> }
 
 ChildInfo {
-    tile_type:        String,
-    polygon:          Vec<Point2>,    // CCW, in parent coords
-    affine_transform: [f64; 6],       // canonical → actual position
-    anchor_vertex:    usize,
-    index:            u32,
-    name:             Option<String>,
+    tile_type:            String,
+    polygon:              Vec<Point2>,    // CCW, in parent coords
+    similarity_transform: [f64; 6],       // canonical → actual position
+    anchor_vertex:        usize,
+    index:                u32,
+    name:                 Option<String>,
+}
+
+PatternInterface {
+    params:        Vec<NormalizedParam>,  // stage: GpuOnly | AttributeOnly | Structural
+    uses_local:    bool,                  // true if `shade` reads `local`
+    leaf_channels: Vec<LeafChannel>,      // minimal state paths read by `shade`
 }
 ```
 
-All of this is consumed by the evaluator and the LSP; none is written
-back to the source file.
+All of this is consumed by the evaluator, GPU renderer, UI inspector, and LSP;
+none is written back to the source file.

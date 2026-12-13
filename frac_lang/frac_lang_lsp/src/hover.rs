@@ -1,7 +1,9 @@
 use frac_lang::ast::{
-    ChildRef, File, Item, RuleBody, Span, Spanned, Substitution, SymmetryGroup,
+    ChildRef, ChildSelector, File, Item, RuleBody, Span, Spanned, Substitution, SymmetryGroup,
 };
-use frac_lang::normalizer::{ChildInfo, NormalizedFile, NormalizedTile};
+use frac_lang::normalizer::{
+    ChildInfo, NormalizedFile, NormalizedScheme, NormalizedStruct, NormalizedTile,
+};
 use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
 
 use crate::document::Document;
@@ -25,6 +27,8 @@ enum HoverTarget {
     Tile { name: String, span: Span },
     Partition { tile: String, name: String, span: Span },
     Child { tile: String, partition: String, child_ref: ChildRefKind, span: Span },
+    Struct { name: String, span: Span },
+    Scheme { name: String, span: Span },
 }
 
 #[derive(Debug)]
@@ -64,12 +68,36 @@ fn find_hover_target(file: &File, offset: usize) -> Option<HoverTarget> {
                     });
                 }
             }
+            Item::Struct(s) => {
+                if contains(s.name.0.span, offset) {
+                    return Some(HoverTarget::Struct {
+                        name: s.name.0.node.clone(),
+                        span: s.name.0.span,
+                    });
+                }
+            }
+            Item::Scheme(s) => {
+                if contains(s.name.0.span, offset) {
+                    return Some(HoverTarget::Scheme {
+                        name: s.name.0.node.clone(),
+                        span: s.name.0.span,
+                    });
+                }
+            }
             Item::Pattern(pat) => {
                 if contains(pat.root.0.span, offset) {
                     return Some(HoverTarget::Tile {
                         name: pat.root.0.node.clone(),
                         span: pat.root.0.span,
                     });
+                }
+                for u in &pat.uses {
+                    if contains(u.node.scheme.0.span, offset) {
+                        return Some(HoverTarget::Scheme {
+                            name: u.node.scheme.0.node.clone(),
+                            span: u.node.scheme.0.span,
+                        });
+                    }
                 }
                 for rule in &pat.rules {
                     if !contains(rule.span, offset) { continue; }
@@ -117,17 +145,23 @@ fn find_in_substitution(sub: &Spanned<Substitution>, offset: usize) -> Option<Ho
         });
     }
     for inj in &s.child_injections {
-        if contains(inj.node.child.span, offset) {
-            let kind = match &inj.node.child.node {
-                ChildRef::Index(i) => ChildRefKind::Index(*i),
-                ChildRef::Name(n) => ChildRefKind::Name(n.0.node.clone()),
-            };
-            return Some(HoverTarget::Child {
-                tile: s.tile.0.node.clone(),
-                partition: s.partition.0.node.clone(),
-                child_ref: kind,
-                span: inj.node.child.span,
-            });
+        let refs: &[Spanned<ChildRef>] = match &inj.node.selector.node {
+            ChildSelector::List(r) | ChildSelector::Except(r) => r,
+            ChildSelector::All => &[],
+        };
+        for cref in refs {
+            if contains(cref.span, offset) {
+                let kind = match &cref.node {
+                    ChildRef::Index(i) => ChildRefKind::Index(*i),
+                    ChildRef::Name(n) => ChildRefKind::Name(n.0.node.clone()),
+                };
+                return Some(HoverTarget::Child {
+                    tile: s.tile.0.node.clone(),
+                    partition: s.partition.0.node.clone(),
+                    child_ref: kind,
+                    span: cref.span,
+                });
+            }
         }
     }
     None
@@ -147,7 +181,74 @@ fn render(target: &HoverTarget, nf: Option<&NormalizedFile>) -> Option<(String, 
             let part = nf.and_then(|nf| nf.partitions.get(&(tile.clone(), partition.clone())));
             Some((render_child(tile, partition, child_ref, part), *span))
         }
+        HoverTarget::Struct { name, span } => {
+            let st = nf.and_then(|nf| nf.structs.get(name));
+            Some((render_struct(name, st), *span))
+        }
+        HoverTarget::Scheme { name, span } => {
+            let sc = nf.and_then(|nf| nf.schemes.get(name));
+            Some((render_scheme(name, sc), *span))
+        }
     }
+}
+
+fn render_struct(name: &str, st: Option<&NormalizedStruct>) -> String {
+    let mut out = format!("**struct** `{name}`\n");
+    let Some(s) = st else {
+        out.push_str("\n*(not normalized)*");
+        return out;
+    };
+    if !s.fields.is_empty() {
+        out.push_str("\n- fields:\n");
+        for f in &s.fields {
+            out.push_str(&format!("  - `{}`: `{}`\n", f.name, f.ty));
+        }
+    }
+    if !s.methods.is_empty() {
+        out.push_str("\n- methods:\n");
+        for m in &s.methods {
+            let kw = if m.is_mut { "mut fn" } else { "fn" };
+            let ps: Vec<String> = m.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+            out.push_str(&format!("  - `{kw} {}({})`\n", m.name, ps.join(", ")));
+        }
+    }
+    out
+}
+
+fn render_scheme(name: &str, sc: Option<&NormalizedScheme>) -> String {
+    let mut out = format!("**scheme** `{name}`\n");
+    let Some(s) = sc else {
+        out.push_str("\n*(not normalized)*");
+        return out;
+    };
+    if !s.params.is_empty() {
+        out.push_str("\n- params:\n");
+        for p in &s.params {
+            let range = p.range.map(|(lo, hi)| format!(" ({lo}..{hi})")).unwrap_or_default();
+            out.push_str(&format!("  - `{}`: `{}`{range}\n", p.name, p.ty));
+        }
+    }
+    if !s.state.is_empty() {
+        out.push_str("\n- state:\n");
+        for f in &s.state {
+            out.push_str(&format!("  - `{}`: `{}`\n", f.name, f.ty));
+        }
+    }
+    if s.has_on_split {
+        out.push_str("\n- has `on_split` hook\n");
+    }
+    if !s.methods.is_empty() {
+        out.push_str("\n- methods:\n");
+        for m in &s.methods {
+            let kw = if m.is_mut { "mut fn" } else { "fn" };
+            let ps: Vec<String> = m.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+            out.push_str(&format!("  - `{kw} {}({})`\n", m.name, ps.join(", ")));
+        }
+    }
+    if s.has_shade {
+        out.push_str("\n- provides `shade`\n");
+    }
+    out
 }
 
 fn render_tile(name: &str, tile: Option<&NormalizedTile>) -> String {
