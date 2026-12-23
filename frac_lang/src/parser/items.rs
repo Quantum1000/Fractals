@@ -23,6 +23,7 @@ impl Parser {
         let mut canonical: Vec<Spanned<Point>> = Vec::new();
         let mut canonical_exprs: Vec<Option<GeomPoint>> = Vec::new();
         let mut edge_curves: Vec<Spanned<TileEdgeCurve>> = Vec::new();
+        let mut circle: Option<Spanned<TileCircle>> = None;
         let mut warp: Option<Spanned<WarpCall>> = None;
         let mut symmetry: Option<Spanned<SymmetryGroup>> = None;
 
@@ -34,6 +35,64 @@ impl Parser {
                     self.advance();
                     let n = self.expect_u32();
                     sides = Some(Spanned::new(n, Span { start, end: self.current_span().start }));
+                }
+                Token::Ident(ref s) if s == "circle" => {
+                    let start = self.current_span().start;
+                    self.advance();
+                    let mut center = Point { x: 0.5, y: 0.5 };
+                    let mut radius = 0.5_f64;
+                    let mut saw_center = false;
+                    if self.at(&Token::LParen) {
+                        let (pt, _) = self.parse_point_or_geom_expr();
+                        center = pt.node;
+                        saw_center = true;
+                    }
+                    if matches!(self.peek().node, Token::Ident(ref r) if r == "radius" || r == "r") {
+                        self.advance();
+                        radius = self.parse_number_f64().abs().max(1e-4);
+                        if !saw_center {
+                            center = Point { x: 0.0, y: 0.0 };
+                        }
+                    } else if matches!(self.peek().node, Token::Float(_) | Token::Int(_)) {
+                        radius = self.parse_number_f64().abs().max(1e-4);
+                        if !saw_center {
+                            center = Point { x: 0.0, y: 0.0 };
+                        }
+                    }
+                    let end = self.current_span().start;
+                    let sp = Span { start, end };
+                    circle = Some(Spanned::new(TileCircle { center, radius }, sp));
+                    // Synthesize exact 4-arc CCW circle representation for downstream geometry & topology
+                    let q_bulge = 2.0_f64.sqrt() - 1.0;
+                    if sides.is_none() {
+                        sides = Some(Spanned::new(4, sp));
+                    }
+                    if canonical.is_empty() {
+                        let pts = [
+                            Point { x: center.x + radius, y: center.y },
+                            Point { x: center.x, y: center.y + radius },
+                            Point { x: center.x - radius, y: center.y },
+                            Point { x: center.x, y: center.y - radius },
+                        ];
+                        for p in pts {
+                            canonical.push(Spanned::new(p, sp));
+                            canonical_exprs.push(None);
+                        }
+                    }
+                    if edge_curves.is_empty() {
+                        for i in 0..4u32 {
+                            edge_curves.push(Spanned::new(
+                                TileEdgeCurve {
+                                    edge_index: Spanned::new(i, sp),
+                                    curve: EdgeCurve::Arc { bulge: q_bulge, bulge_expr: None },
+                                },
+                                sp,
+                            ));
+                        }
+                    }
+                    if symmetry.is_none() {
+                        symmetry = Some(Spanned::new(SymmetryGroup::Dihedral(4), sp));
+                    }
                 }
                 Token::Ident(ref s) if s == "canonical" => {
                     self.advance();
@@ -89,7 +148,7 @@ impl Parser {
             canonical_exprs.clear();
         }
 
-        TileDecl { name, sides, canonical, canonical_exprs, edge_curves, warp, symmetry }
+        TileDecl { name, sides, canonical, canonical_exprs, edge_curves, circle, warp, symmetry }
     }
 
     fn starts_canonical_point(&self) -> bool {
@@ -583,6 +642,7 @@ impl Parser {
         let mut guides = Vec::new();
         let mut cuts = Vec::new();
         let mut child_names = Vec::new();
+        let mut peels = Vec::new();
 
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
             let _lp = self.pos;
@@ -632,6 +692,27 @@ impl Parser {
                     let end = self.current_span().start;
                     cuts.push(Spanned::new(Cut { from, to, curve }, Span { start, end }));
                 }
+                Token::Ident(ref s) if s == "peel" => {
+                    // peel (dx, dy) [as name] [: tile]
+                    let start = self.current_span().start;
+                    self.advance();
+                    let (shift, _) = self.parse_point_or_geom_expr();
+                    let pname = if self.eat(&Token::KwAs) {
+                        Some(self.expect_child_name_ref())
+                    } else {
+                        None
+                    };
+                    let ptile = if self.eat(&Token::Colon) {
+                        Some(self.expect_tile_ref())
+                    } else {
+                        None
+                    };
+                    let end = self.current_span().start;
+                    peels.push(Spanned::new(
+                        PeelDecl { shift, name: pname, tile: ptile },
+                        Span { start, end },
+                    ));
+                }
                 Token::KwChild => {
                     // §4.6 forms:
                     //   child N = name
@@ -678,7 +759,7 @@ impl Parser {
             self.ensure_progress(_lp);
         }
         self.expect(&Token::RBrace);
-        PartitionDecl { tile, tile_is_class, name, vertices, guides, cuts, child_names }
+        PartitionDecl { tile, tile_is_class, name, vertices, guides, cuts, child_names, peels }
     }
 
     // -----------------------------------------------------------------------

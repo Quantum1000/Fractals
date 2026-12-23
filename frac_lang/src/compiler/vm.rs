@@ -4,8 +4,8 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::normalizer::geom;
 use crate::warp::{
-    choose_adaptive_subdiv, sample_warped_boundary, tessellate_warped_polygon, WarpChain, WarpOp,
-    WarpedTessVertex,
+    sample_warped_boundary, tessellate_warped_polygon, tessellate_warped_polygon_adaptive,
+    WarpChain, WarpOp, WarpedTessVertex,
 };
 use super::ir::*;
 use super::wgsl::{pack_leaf_slot, MAX_LEAF_FLOATS};
@@ -29,6 +29,9 @@ pub struct EvalScratch {
     locals: Vec<SlotVal>,
     tess_verts: Vec<WarpedTessVertex>,
     tess_indices: Vec<u32>,
+    /// Cached real `root_warp` when `cfg.skip_root_warp = true`, so `min_size` cutoffs in
+    /// flat `(u, v)` pullback evaluation match real world-space screen density identically to Option A!
+    root_warp_cutoff: Option<Option<WarpChain>>,
 }
 
 impl EvalScratch {
@@ -37,7 +40,23 @@ impl EvalScratch {
             locals: vec![SlotVal::None; local_count],
             tess_verts: Vec::new(),
             tess_indices: Vec::new(),
+            root_warp_cutoff: None,
         }
+    }
+
+    #[inline]
+    fn get_root_warp_for_cutoff<'a>(
+        &'a mut self,
+        prog: &CompiledProgram,
+        uniforms: &[SlotVal],
+        cfg: &FastEvalConfig,
+    ) -> Option<&'a WarpChain> {
+        if !cfg.skip_root_warp || prog.root_warp.is_none() {
+            return None;
+        }
+        self.root_warp_cutoff
+            .get_or_insert_with(|| Some(build_root_warp(prog, uniforms)))
+            .as_ref()
     }
 }
 
@@ -87,7 +106,7 @@ pub fn expand_seed_tasks(
 
     let root = EvalTask {
         tile_id: prog.root_tile,
-        warp: build_root_warp(prog, uniforms),
+        warp: build_root_warp_for_cfg(prog, uniforms, cfg),
         slots: prog.initial_slots.clone(),
         depth: 0,
     };
@@ -190,14 +209,17 @@ where
         return Ok(());
     }
     let tile = &prog.tiles[tile_id as usize];
-    if !visible_in_viewport(tile, warp, cfg.viewport.as_ref()) {
+    if !visible_in_viewport(tile, warp, cfg.viewport.as_ref(), cfg.skip_root_warp) {
         return Ok(());
     }
 
     let scale = compute_scale_warp(tile, warp);
     let g = build_geom_warp(prog, tile, warp, depth, scale);
 
-    let cutoff_size = cfg.min_size.map(|_| compute_cutoff_size_warp(tile, warp, cfg.size_metric));
+    let cutoff_size = cfg.min_size.map(|_| {
+        let rw = scratch.get_root_warp_for_cutoff(prog, uniforms, cfg);
+        compute_cutoff_size_effective(tile, warp, rw, cfg.size_metric)
+    });
     let should_stop = depth >= cfg.max_depth
         || cfg.min_size.zip(cutoff_size).map_or(false, |(ms, sz)| sz < ms);
 
@@ -363,7 +385,7 @@ impl IncrementalEvaluator {
             self.root_initialized = true;
             self.stack.push(EvalTask {
                 tile_id: prog.root_tile,
-                warp: build_root_warp(prog, uniforms),
+                warp: build_root_warp_for_cfg(prog, uniforms, cfg),
                 slots: prog.initial_slots.clone(),
                 depth: 0,
             });
@@ -385,14 +407,46 @@ impl IncrementalEvaluator {
 }
 
 /// Conservative bounding-box check against an optional world viewport (handles both affine and warped tiles).
+const UNIT_CHART_SQUARE: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+#[inline]
+fn warp_ends_with_chart(warp: &WarpChain) -> bool {
+    match warp {
+        WarpChain::Affine(_) => false,
+        WarpChain::Chain(ops) => ops.last().map_or(false, |op| op.is_chart_warp()),
+    }
+}
+
+/// Input domain polygon for `tile` under `warp`: when `warp` ends with a chart warp
+/// (`log_polar`, `concentric`, `perimeter_spiral`, `polar`, `bipolar`), its input domain is
+/// `[0, 1]^2` even when `tile` itself is a non-quad (`circle_square`, `disk`, or a clipped N-gon).
+#[inline]
+fn effective_domain_poly<'a>(tile: &'a CompiledTile, warp: &WarpChain) -> &'a [[f64; 2]] {
+    if warp_ends_with_chart(warp) && (tile.canonical.len() != 4 || tile.circle.is_some()) {
+        &UNIT_CHART_SQUARE
+    } else {
+        &tile.canonical
+    }
+}
+
+#[inline]
+fn effective_domain_centroid(tile: &CompiledTile, warp: &WarpChain) -> [f64; 2] {
+    if warp_ends_with_chart(warp) && (tile.canonical.len() != 4 || tile.circle.is_some()) {
+        [0.5, 0.5]
+    } else {
+        tile.canonical_centroid
+    }
+}
+
 #[inline]
 fn visible_in_viewport(
     tile: &CompiledTile,
     warp: &WarpChain,
     viewport: Option<&EvalViewport>,
+    skip_root_warp: bool,
 ) -> bool {
     let Some(vp) = viewport else { return true; };
-    let [min_x, min_y, max_x, max_y] = if let Some(t) = warp.as_affine() {
+    let [mut min_x, mut min_y, mut max_x, mut max_y] = if let Some(t) = warp.as_affine() {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -407,8 +461,34 @@ fn visible_in_viewport(
         }
         [min_x, min_y, max_x, max_y]
     } else {
-        warp.conservative_bounds(&tile.canonical)
+        let dom_poly = effective_domain_poly(tile, warp);
+        let mut b = warp.conservative_bounds(dom_poly);
+        if !tile.peel_shifts.is_empty() {
+            let c = effective_domain_centroid(tile, warp);
+            for &[du, dv] in &tile.peel_shifts {
+                for &s in &[1.0, 4.0, 12.0] {
+                    let p = warp.eval([c[0] + s * du, c[1] + s * dv]);
+                    if p[0].is_finite() && p[1].is_finite() {
+                        b[0] = b[0].min(p[0]);
+                        b[1] = b[1].min(p[1]);
+                        b[2] = b[2].max(p[0]);
+                        b[3] = b[3].max(p[1]);
+                    }
+                }
+            }
+        }
+        b
     };
+    // In unwarped pullback `(u, v)` space, a peel tile's descendants extend infinitely along
+    // `(du, dv)`, so only cull once the peeled tile itself has marched past the viewport!
+    if skip_root_warp && !tile.peel_shifts.is_empty() {
+        for &[du, dv] in &tile.peel_shifts {
+            if du > 1e-6 { max_x = f64::INFINITY; }
+            if du < -1e-6 { min_x = f64::NEG_INFINITY; }
+            if dv > 1e-6 { max_y = f64::INFINITY; }
+            if dv < -1e-6 { min_y = f64::NEG_INFINITY; }
+        }
+    }
     max_x >= vp.min_x && min_x <= vp.max_x && max_y >= vp.min_y && min_y <= vp.max_y
 }
 
@@ -424,7 +504,7 @@ fn compute_scale_warp(tile: &CompiledTile, warp: &WarpChain) -> f64 {
     if let Some(t) = warp.as_affine() {
         compute_scale(&t)
     } else {
-        warp.diff_metrics(tile.canonical_centroid).scale
+        warp.diff_metrics(effective_domain_centroid(tile, warp)).scale
     }
 }
 
@@ -449,11 +529,43 @@ fn compute_cutoff_size_warp(tile: &CompiledTile, warp: &WarpChain, metric: SizeM
     if let Some(t) = warp.as_affine() {
         compute_cutoff_size(tile, &t, metric)
     } else {
-        let m = warp.diff_metrics(tile.canonical_centroid);
+        let m = warp.boundary_diff_metrics(effective_domain_centroid(tile, warp));
+        let (area, min_w) = if warp_ends_with_chart(warp) && (tile.canonical.len() != 4 || tile.circle.is_some()) {
+            (1.0, 1.0)
+        } else {
+            (tile.canonical_area, tile.canonical_min_width)
+        };
         match metric {
-            SizeMetric::AreaScale => (m.det.abs() * tile.canonical_area).sqrt(),
-            SizeMetric::MinThickness => m.sigma_min * tile.canonical_min_width,
+            SizeMetric::AreaScale => (m.det.abs() * area).sqrt(),
+            SizeMetric::MinThickness => m.sigma_min * min_w,
         }
+    }
+}
+
+/// Screen-density-matched cutoff size: when `skip_root_warp = true` (Option B pullback),
+/// composes the real `root_warp` Jacobian at the tile's `(u, v)` centroid so outer rings
+/// subdivide to native screen pixels and inner exponential rings stop identically to Option A!
+#[inline]
+fn compute_cutoff_size_effective(
+    tile: &CompiledTile,
+    warp: &WarpChain,
+    root_warp_cutoff: Option<&WarpChain>,
+    metric: SizeMetric,
+) -> f64 {
+    let base = compute_cutoff_size_warp(tile, warp, metric);
+    let Some(rw) = root_warp_cutoff else {
+        return base;
+    };
+    let uv_c = warp.eval(tile.canonical_centroid);
+    let rm = rw.diff_metrics(uv_c);
+    let factor = match metric {
+        SizeMetric::AreaScale => rm.det.abs().sqrt(),
+        SizeMetric::MinThickness => rm.sigma_min,
+    };
+    if factor.is_finite() {
+        base * factor
+    } else {
+        base
     }
 }
 
@@ -467,13 +579,14 @@ fn build_geom_warp(
     if let Some(t) = warp.as_affine() {
         return build_geom(prog, tile, &t, depth, scale);
     }
+    let dom_c = effective_domain_centroid(tile, warp);
     let pos = if prog.needs_pos || prog.needs_random {
-        warp.eval(tile.canonical_centroid)
+        warp.eval(dom_c)
     } else {
         [0.0, 0.0]
     };
     let (orientation, shear, stretch) = if prog.needs_geom_decomp {
-        let m = warp.diff_metrics(tile.canonical_centroid);
+        let m = warp.diff_metrics(dom_c);
         (m.orientation.to_degrees(), m.shear, m.stretch)
     } else {
         (0.0, 0.0, 1.0)
@@ -561,21 +674,64 @@ fn emit_leaf(
         channels[3] = rgba[3] as f32;
     }
 
+    let tile = &prog.tiles[tile_id as usize];
     if let Some(t) = warp.as_affine() {
+        // When an infinite-peel tile stops (due to `min_size` or `max_depth`) in flat `(u, v)`
+        // pullback space, extend its affine leaf across the remaining viewport along its peel
+        // direction so the inner core fills cleanly to exact center with ZERO hole!
+        if cfg.skip_root_warp && !tile.peel_shifts.is_empty() {
+            if let Some(vp) = cfg.viewport {
+                let mut u0 = t[2];
+                let mut u1 = t[2] + t[0];
+                for &[du, _dv] in &tile.peel_shifts {
+                    if du > 1e-6 && t[0] > 1e-6 {
+                        u1 = u1.max(vp.max_x + 0.5);
+                    } else if du < -1e-6 && t[0] > 1e-6 {
+                        u0 = u0.min(vp.min_x - 0.5);
+                    }
+                }
+                // Emit an exact rectilinear strip quad covering [u0, u1] × [0, 1] in chart space
+                // (works even when the root tile's world shape ∂T is a circle, triangle, or pentagon!)
+                let base_v = batches.warped_vertices.len() as u32;
+                let pts = [
+                    ([u0 as f32, 0.0], [0.0, 0.0], [-1.0, -1.0]),
+                    ([u1 as f32, 0.0], [1.0, 0.0], [1.0, -1.0]),
+                    ([u1 as f32, 1.0], [1.0, 1.0], [1.0, 1.0]),
+                    ([u0 as f32, 1.0], [0.0, 1.0], [-1.0, 1.0]),
+                ];
+                for (wp, uv, od) in pts {
+                    batches.warped_vertices.push(WarpedVertex {
+                        world_pos: wp,
+                        local_uv: uv,
+                        outward_dir: od,
+                        channels,
+                    });
+                }
+                batches.warped_indices.extend_from_slice(&[
+                    base_v,
+                    base_v + 1,
+                    base_v + 2,
+                    base_v,
+                    base_v + 2,
+                    base_v + 3,
+                ]);
+                batches.warped_tile_count += 1;
+                return;
+            }
+        }
         batches.by_tile[tile_id as usize].push(TileInstance {
             xform0: [t[0] as f32, t[1] as f32, t[2] as f32],
             xform1: [t[3] as f32, t[4] as f32, t[5] as f32],
             channels,
         });
     } else {
-        let tile = &prog.tiles[tile_id as usize];
-        let subdiv = choose_adaptive_subdiv(&tile.canonical, warp, cfg.px_per_world, 16);
         scratch.tess_verts.clear();
         scratch.tess_indices.clear();
-        tessellate_warped_polygon(
-            &tile.canonical,
+        tessellate_warped_polygon_adaptive(
+            effective_domain_poly(tile, warp),
             warp,
-            subdiv,
+            cfg.px_per_world,
+            32,
             &mut scratch.tess_verts,
             &mut scratch.tess_indices,
         );
@@ -585,6 +741,7 @@ fn emit_leaf(
             batches.warped_vertices.push(WarpedVertex {
                 world_pos: tv.world_pos,
                 local_uv: tv.local_uv,
+                outward_dir: tv.outward_dir,
                 channels,
             });
         }
@@ -594,6 +751,66 @@ fn emit_leaf(
         }
         batches.warped_tile_count += 1;
     }
+}
+
+/// Evaluate `prog.root_warp` into a concrete `WarpOp` (if present and single-op),
+/// for GPU inverse-pullback rendering and Blueprint unwarped boundary-curve overlays.
+pub fn eval_root_warp_op(prog: &CompiledProgram, uniforms: &[SlotVal]) -> Option<WarpOp> {
+    let rw = prog.root_warp.as_ref()?;
+    let tile = &prog.tiles[prog.root_tile as usize];
+    let mut locals = vec![SlotVal::None; prog.local_count];
+    let g = GeomInputs {
+        pos: tile.canonical_centroid,
+        local: tile.canonical_centroid,
+        scale: 1.0,
+        orientation: 0.0,
+        shear: 0.0,
+        stretch: 1.0,
+        depth: 0,
+        random: 0.0,
+        child_index: 0,
+    };
+    match eval_warp_call(rw, tile, &prog.initial_slots, uniforms, &mut locals, &g)? {
+        WarpChain::Chain(mut ops) if ops.len() == 1 => Some(ops.pop().unwrap()),
+        _ => None,
+    }
+}
+
+/// Build the root tile's initial `WarpChain`, respecting `cfg.skip_root_warp`.
+pub(crate) fn build_root_warp_for_cfg(
+    prog: &CompiledProgram,
+    uniforms: &[SlotVal],
+    cfg: &FastEvalConfig,
+) -> WarpChain {
+    if !cfg.skip_root_warp {
+        return build_root_warp(prog, uniforms);
+    }
+    let tile = &prog.tiles[prog.root_tile as usize];
+    let mut locals = vec![SlotVal::None; prog.local_count];
+    let g = GeomInputs {
+        pos: tile.canonical_centroid,
+        local: tile.canonical_centroid,
+        scale: 1.0,
+        orientation: 0.0,
+        shear: 0.0,
+        stretch: 1.0,
+        depth: 0,
+        random: 0.0,
+        child_index: 0,
+    };
+    let has_chart_root = eval_root_warp_op(prog, uniforms).map_or(false, |op| op.is_chart_warp());
+    let mut w = WarpChain::identity();
+    if !has_chart_root {
+        if let Some(ref cw) = tile.curve_warp {
+            w = w.compose_chain(cw);
+        }
+    }
+    if let Some(ref tw) = tile.warp {
+        if let Some(op_chain) = eval_warp_call(tw, tile, &prog.initial_slots, uniforms, &mut locals, &g) {
+            w = w.compose_chain(&op_chain);
+        }
+    }
+    w
 }
 
 /// Build the root tile's initial `WarpChain` (combining `pattern.warp`, root `tile.curve_warp`, and root `tile.warp`).
@@ -612,13 +829,19 @@ pub(crate) fn build_root_warp(prog: &CompiledProgram, uniforms: &[SlotVal]) -> W
         child_index: 0,
     };
     let mut w = WarpChain::identity();
+    let mut has_chart_root = false;
     if let Some(ref rw) = prog.root_warp {
         if let Some(op_chain) = eval_warp_call(rw, tile, &prog.initial_slots, uniforms, &mut locals, &g) {
+            if let WarpChain::Chain(ref ops) = op_chain {
+                has_chart_root = ops.iter().any(|op| op.is_chart_warp());
+            }
             w = w.compose_chain(&op_chain);
         }
     }
-    if let Some(ref cw) = tile.curve_warp {
-        w = w.compose_chain(cw);
+    if !has_chart_root {
+        if let Some(ref cw) = tile.curve_warp {
+            w = w.compose_chain(cw);
+        }
     }
     if let Some(ref tw) = tile.warp {
         if let Some(op_chain) = eval_warp_call(tw, tile, &prog.initial_slots, uniforms, &mut locals, &g) {
@@ -643,10 +866,35 @@ fn compose_child_warp(
     cg: &GeomInputs,
     mut out_align_name: Option<&mut Option<String>>,
 ) -> WarpChain {
+    let child_tile = &prog.tiles[child.tile_id as usize];
+    let child_has_chart_warp = child_tile.warp.as_ref().map_or(false, |w| {
+        matches!(
+            w.kind.as_str(),
+            "log_polar"
+                | "spiral"
+                | "log_polar_square"
+                | "conformal_square_spiral"
+                | "perimeter_spiral"
+                | "tile_spiral"
+                | "square_spiral"
+                | "polar"
+                | "bipolar"
+                | "concentric"
+                | "radial_perimeter"
+                | "circle_square"
+        )
+    });
+
     let mut child_warp = if child.tile_id == slot.tile_id {
-        if let Some(ref cw) = slot.curve_warp {
-            parent_warp.compose_chain(cw)
+        if !child_has_chart_warp {
+            if let Some(ref cw) = slot.curve_warp {
+                parent_warp.compose_chain(cw)
+            } else {
+                parent_warp.compose_affine(&slot.similarity_transform)
+            }
         } else {
+            // Chart-warped child tiles map their own [0,1]^2 chart onto `child_tile.edge_curves`,
+            // so compose only the affine slot placement (never double-bend via `slot.curve_warp`!).
             parent_warp.compose_affine(&slot.similarity_transform)
         }
     } else {
@@ -654,7 +902,6 @@ fn compose_child_warp(
         parent_warp.compose_affine(&local_xf)
     };
 
-    let child_tile = &prog.tiles[child.tile_id as usize];
     if let Some(act) = actions {
         if let Some(ref align_ir) = act.alignment {
             if let SlotVal::GroupElem(elem_id) = eval_expr(align_ir, child_slots, uniforms, locals, cg) {
@@ -667,12 +914,19 @@ fn compose_child_warp(
             }
         }
     }
-    if let Some(ref cw) = child_tile.curve_warp {
-        child_warp = child_warp.compose_chain(cw);
+    // Avoid double-bending: skip `child_tile.curve_warp` when `slot.curve_warp` already applied
+    // the exact curved face boundary, when `child.is_peel` translates in chart space, or when
+    // `child_tile.warp` is itself a chart warp (`concentric`/`perimeter_spiral`/`log_polar`).
+    if !child.is_peel && !child_has_chart_warp && slot.curve_warp.is_none() {
+        if let Some(ref cw) = child_tile.curve_warp {
+            child_warp = child_warp.compose_chain(cw);
+        }
     }
     if let Some(ref tw) = child_tile.warp {
-        if let Some(op_chain) = eval_warp_call(tw, child_tile, child_slots, uniforms, locals, cg) {
-            child_warp = child_warp.compose_chain(&op_chain);
+        if !child.is_peel {
+            if let Some(op_chain) = eval_warp_call(tw, child_tile, child_slots, uniforms, locals, cg) {
+                child_warp = child_warp.compose_chain(&op_chain);
+            }
         }
     }
     if let Some(act) = actions {
@@ -729,13 +983,26 @@ fn eval_warp_call(
     let op = match w.kind.as_str() {
         "log_polar" | "spiral" => {
             // Default growth = 4 * ln(phi) -> exact Golden Spiral per full turn!
+            // When `cx`/`cy`/`radial_offset` are omitted, auto-center on the containing tile's
+            // centroid and set `r_outer = canonical_radius` so `u = 0` starts cleanly at the
+            // tile's outer rim (whether circular disk, square, triangle, or pentagon) and clips
+            // universally to `∂T` without distorting any vertex!
             let turns = get_f("turns", 0, 1.0);
-            let growth = get_f("growth", 1, 1.9248473002384139 * turns.abs().max(0.25));
+            let growth_mag = get_f("growth", 1, 1.9248473002384139 * turns.abs().max(0.25));
             let strip_angle = get_f("strip_angle", 2, std::f64::consts::TAU);
-            let radial_offset = get_f("radial_offset", 3, -growth * 0.85);
+            let has_explicit_offset = vals
+                .iter()
+                .any(|(n, _)| *n == Some("radial_offset"))
+                || vals.iter().filter(|(n, _)| n.is_none()).count() > 3;
+            let default_r_max = tile.canonical_radius.max(1e-4);
+            let (growth, radial_offset) = if has_explicit_offset {
+                (growth_mag, get_f("radial_offset", 3, -growth_mag))
+            } else {
+                (-growth_mag.abs(), default_r_max.ln())
+            };
             let angle_offset = get_f("angle_offset", 4, 0.0);
-            let cx = get_f("cx", 5, 0.0);
-            let cy = get_f("cy", 6, 0.0);
+            let cx = get_f("cx", 5, tile.canonical_centroid[0]);
+            let cy = get_f("cy", 6, tile.canonical_centroid[1]);
             WarpOp::LogPolar {
                 turns,
                 growth,
@@ -744,6 +1011,49 @@ fn eval_warp_call(
                 angle_offset,
                 origin: [cx, cy],
             }
+        }
+        "log_polar_square" | "conformal_square_spiral" => {
+            // Legacy alias for `log_polar` — now unified into `WarpOp::LogPolar` + universal `ClipShape`!
+            let turns = get_f("turns", 0, 0.5);
+            let growth = get_f("growth", 1, 1.4).abs().max(0.05);
+            let angle_offset = get_f("angle_offset", 2, 0.0);
+            let cx = get_f("cx", 3, tile.canonical_centroid[0]);
+            let cy = get_f("cy", 4, tile.canonical_centroid[1]);
+            let half_size = get_f("half_size", 5, 0.5).abs().max(0.05);
+            let r_max = half_size * std::f64::consts::SQRT_2;
+            WarpOp::LogPolar {
+                turns,
+                growth: -growth,
+                strip_angle: std::f64::consts::TAU,
+                radial_offset: r_max.ln(),
+                angle_offset,
+                origin: [cx, cy],
+            }
+        }
+        "perimeter_spiral" | "tile_spiral" | "square_spiral" => {
+            let turns = get_f("turns", 0, 0.5);
+            let growth = get_f("growth", 1, 1.5);
+            let roundness = get_f("roundness", 2, 0.45);
+            let angle_offset = get_f("angle_offset", 3, 0.0);
+            let edges = if !tile.edge_curves.is_empty() {
+                tile.edge_curves.clone()
+            } else {
+                let n = tile.canonical.len();
+                (0..n)
+                    .map(|i| crate::warp::CurveEdge::Line {
+                        a: tile.canonical[i],
+                        b: tile.canonical[(i + 1) % n],
+                    })
+                    .collect()
+            };
+            WarpOp::perimeter_spiral(
+                edges,
+                tile.canonical_centroid,
+                turns,
+                growth,
+                roundness,
+                angle_offset,
+            )
         }
         "polar" => {
             let r0 = get_f("r0", 0, 0.15);
@@ -786,17 +1096,50 @@ fn eval_warp_call(
             let falloff = get_f("falloff", 1, 0.65);
             let cx = get_f("cx", 2, tile.canonical_centroid[0]);
             let cy = get_f("cy", 3, tile.canonical_centroid[1]);
-            WarpOp::Swirl { strength, falloff, origin: [cx, cy] }
+            WarpOp::Swirl {
+                strength,
+                falloff,
+                origin: [cx, cy],
+                boundary: tile.canonical.clone(),
+            }
+        }
+        "pinch" | "bulge" | "lens" => {
+            let strength = get_f("strength", 0, 0.8);
+            let cx = get_f("cx", 1, tile.canonical_centroid[0]);
+            let cy = get_f("cy", 2, tile.canonical_centroid[1]);
+            WarpOp::Pinch {
+                strength,
+                origin: [cx, cy],
+                boundary: tile.canonical.clone(),
+            }
+        }
+        "wave" | "ripple" => {
+            let strength = get_f("strength", 0, 0.8);
+            let freq = get_f("freq", 1, 1.5);
+            let phase = get_f("phase", 2, 0.0);
+            let cx = get_f("cx", 3, tile.canonical_centroid[0]);
+            let cy = get_f("cy", 4, tile.canonical_centroid[1]);
+            WarpOp::Wave {
+                strength,
+                freq,
+                phase,
+                origin: [cx, cy],
+                boundary: tile.canonical.clone(),
+            }
         }
         "circle_square" => {
+            // Backward-compatible alias for the classic 3/4-circle + 1/4-square concentric warp.
             let radius = get_f("radius", 0, 1.0);
             let roundness = get_f("roundness", 1, 0.0);
             let twist = get_f("twist", 2, 0.0);
             WarpOp::circle_square_mix(radius, roundness, twist)
         }
-        "radial_perimeter" => {
+        "concentric" | "radial_perimeter" => {
+            // Universal perimeter-parallel concentric warp on ANY tile shape (straight or curved)!
             let roundness = get_f("roundness", 0, 0.0);
             let twist = get_f("twist", 1, 0.0);
+            let cx = get_f("cx", 2, tile.canonical_centroid[0]);
+            let cy = get_f("cy", 3, tile.canonical_centroid[1]);
             let edges = if !tile.edge_curves.is_empty() {
                 tile.edge_curves.clone()
             } else {
@@ -808,7 +1151,7 @@ fn eval_warp_call(
                     })
                     .collect()
             };
-            WarpOp::radial_perimeter(edges, tile.canonical_centroid, roundness, twist)
+            WarpOp::radial_perimeter(edges, [cx, cy], roundness, twist)
         }
         _ => return None,
     };
@@ -1012,7 +1355,7 @@ fn step_one(
     batches: &mut RenderBatches,
 ) -> Option<Vec<EvalTask>> {
     let tile = &prog.tiles[task.tile_id as usize];
-    if !visible_in_viewport(tile, &task.warp, cfg.viewport.as_ref()) {
+    if !visible_in_viewport(tile, &task.warp, cfg.viewport.as_ref(), cfg.skip_root_warp) {
         return None;
     }
 
@@ -1022,11 +1365,15 @@ fn step_one(
     if let Some(limit) = cfg.max_instances {
         if batches.total_instances() >= limit {
             batches.truncated = true;
+            emit_leaf(prog, task.tile_id, &task.warp, &task.slots, uniforms, cfg, scratch, &g, batches);
             return None;
         }
     }
 
-    let cutoff_size = cfg.min_size.map(|_| compute_cutoff_size_warp(tile, &task.warp, cfg.size_metric));
+    let cutoff_size = cfg.min_size.map(|_| {
+        let rw = scratch.get_root_warp_for_cutoff(prog, uniforms, cfg);
+        compute_cutoff_size_effective(tile, &task.warp, rw, cfg.size_metric)
+    });
     let should_stop = task.depth >= cfg.max_depth
         || cfg.min_size.zip(cutoff_size).map_or(false, |(ms, sz)| sz < ms);
     if should_stop {
@@ -1103,7 +1450,7 @@ fn expand_rec(
         return;
     }
     let tile = &prog.tiles[tile_id as usize];
-    if !visible_in_viewport(tile, warp, cfg.viewport.as_ref()) {
+    if !visible_in_viewport(tile, warp, cfg.viewport.as_ref(), cfg.skip_root_warp) {
         return;
     }
 
@@ -1113,10 +1460,14 @@ fn expand_rec(
 
     if capped {
         batches.truncated = true;
+        emit_leaf(prog, tile_id, warp, slots, uniforms, cfg, scratch, &g, batches);
         return;
     }
 
-    let cutoff_size = cfg.min_size.map(|_| compute_cutoff_size_warp(tile, warp, cfg.size_metric));
+    let cutoff_size = cfg.min_size.map(|_| {
+        let rw = scratch.get_root_warp_for_cutoff(prog, uniforms, cfg);
+        compute_cutoff_size_effective(tile, warp, rw, cfg.size_metric)
+    });
     let should_stop = depth >= cfg.max_depth
         || cfg.min_size.zip(cutoff_size).map_or(false, |(ms, sz)| sz < ms);
     if should_stop {
@@ -1759,17 +2110,19 @@ fn pick_rec(
     ancestry: &mut Vec<PickedStep>,
 ) -> Option<PickedTile> {
     let tile = &prog.tiles[tile_id as usize];
+    let dom_poly = effective_domain_poly(tile, warp);
     if let Some(t) = warp.as_affine() {
         if !point_in_bounding_circle(tile, &t, world_pt) {
             return None;
         }
     } else {
-        let [min_x, min_y, max_x, max_y] = warp.conservative_bounds(&tile.canonical);
+        let [min_x, min_y, max_x, max_y] = warp.conservative_bounds(dom_poly);
         if world_pt[0] < min_x || world_pt[0] > max_x || world_pt[1] < min_y || world_pt[1] > max_y {
             return None;
         }
     }
-    let world_polygon = sample_warped_boundary(&tile.canonical, warp, 6);
+    let bnd_steps = if warp_ends_with_chart(warp) { 48 } else { 8 };
+    let world_polygon = sample_warped_boundary(dom_poly, warp, bnd_steps);
     if !point_in_polygon(world_pt, &world_polygon) {
         return None;
     }
@@ -1799,7 +2152,10 @@ fn pick_rec(
         slots: slots.to_vec(),
     });
 
-    let cutoff_size = cfg.min_size.map(|_| compute_cutoff_size_warp(tile, warp, cfg.size_metric));
+    let cutoff_size = cfg.min_size.map(|_| {
+        let rw = scratch.get_root_warp_for_cutoff(prog, uniforms, cfg);
+        compute_cutoff_size_effective(tile, warp, rw, cfg.size_metric)
+    });
     let should_stop = depth >= cfg.max_depth
         || cfg.min_size.zip(cutoff_size).map_or(false, |(ms, sz)| sz < ms);
 
@@ -1883,6 +2239,9 @@ fn pick_rec(
 pub struct ShadedPreviewPoly {
     pub tile_id: TileId,
     pub polygon: Vec<[f64; 2]>,
+    /// Optional 2D parametric triangulation `(world_verts, tri_indices)` for warped/annular tiles
+    /// so Blueprint Colors mode never suffers 1D ear-clipping artifacts across periodic seams!
+    pub mesh_tris: Option<(Vec<[f64; 2]>, Vec<u32>)>,
     pub rgba: [f32; 4],
     pub depth: u32,
     /// True if expansion stopped early because this tile has no `rule` in `pattern`.
@@ -2040,6 +2399,7 @@ pub fn evaluate_shaded_preview(
                 out.push(ShadedPreviewPoly {
                     tile_id: node.tile_id,
                     polygon: world_poly,
+                    mesh_tris: None,
                     rgba: [rgba[0] as f32, rgba[1] as f32, rgba[2] as f32, rgba[3] as f32],
                     depth: node.rel_depth,
                     stopped_no_rule: false,
@@ -2090,6 +2450,7 @@ pub fn evaluate_shaded_preview(
             out.push(ShadedPreviewPoly {
                 tile_id: node.tile_id,
                 polygon: world_poly,
+                mesh_tris: None,
                 rgba: [rgba[0] as f32, rgba[1] as f32, rgba[2] as f32, rgba[3] as f32],
                 depth: node.rel_depth,
                 stopped_no_rule: node.rel_depth < max_depth && tile.rule.is_none(),
@@ -2097,5 +2458,702 @@ pub fn evaluate_shaded_preview(
         }
     }
 
+    out
+}
+
+/// One warped ancestor level above the focused tile in Blueprint Warped mode
+/// (`rel_depth = -1` for immediate parent, `-2` for grandparent, etc.).
+#[derive(Clone, Debug)]
+pub struct WarpedAncestorContext {
+    pub rel_depth: i32,
+    pub tile_name: String,
+    pub part_name: String,
+    pub warp: WarpChain,
+    pub canonical: Vec<[f64; 2]>,
+    pub slots: Vec<SlotVal>,
+    pub depth: u32,
+    pub focused_child_idx: u32,
+    /// Surrounding sibling slots: `(child_index, sibling_warp, sibling_canonical, label, is_peel)`.
+    pub siblings: Vec<(u32, WarpChain, Vec<[f64; 2]>, String, bool)>,
+}
+
+/// Active warp context for a focused Blueprint tile/partition, including per-child composed warps,
+/// warped ancestors/siblings, and interior warp metadata for drawing implicit coordinate grids.
+#[derive(Clone, Debug)]
+pub struct BlueprintWarpContext {
+    /// Exact composed `WarpChain` mapping the focused tile's canonical domain -> world space.
+    pub focus_warp: WarpChain,
+    /// True when the root, ancestor path, focused tile, or any child has a non-affine warp or curved cut.
+    pub has_any_warp: bool,
+    /// Per-child warp info: `(child_index, world_warp, child_canonical, has_interior_warp, is_peel)`.
+    pub child_warps: Vec<(u32, WarpChain, Vec<[f64; 2]>, bool, bool)>,
+    /// Slot values at the focused tile (for accurate Colors mode shading).
+    pub focus_slots: Vec<SlotVal>,
+    /// Warped ancestor levels (`rel_depth = -1, -2, ...`) with sibling boundaries & slots.
+    pub ancestors: Vec<WarpedAncestorContext>,
+}
+
+/// Compute the active `BlueprintWarpContext` for `(focus_tile_name, focus_part_name)` given the
+/// user's downward `focus_stack_child_indices` from the root (or finding the first occurrence of
+/// `focus_tile_name` from the root via BFS up to depth 4 when `focus_stack_child_indices` is empty).
+pub fn compute_blueprint_warp_context(
+    prog: &CompiledProgram,
+    uniforms: &[SlotVal],
+    focus_tile_name: &str,
+    focus_part_name: &str,
+    focus_stack_child_indices: &[u32],
+) -> BlueprintWarpContext {
+    let root_warp = build_root_warp(prog, uniforms);
+    let mut cur_tid = prog.root_tile;
+    let mut cur_warp = root_warp.clone();
+    let mut cur_slots = prog.initial_slots.clone();
+    let mut scratch = EvalScratch::new(prog.local_count);
+    let mut raw_ancestors: Vec<(TileId, String, WarpChain, Vec<SlotVal>, u32, u32, Vec<(u32, WarpChain, Vec<[f64; 2]>, String, bool)>)> =
+        Vec::new();
+
+    // Helper: walk a known sequence of child indices from root, recording every ancestor & sibling!
+    let walk_path = |path: &[u32],
+                     cur_tid: &mut TileId,
+                     cur_warp: &mut WarpChain,
+                     cur_slots: &mut Vec<SlotVal>,
+                     scratch: &mut EvalScratch,
+                     raw_anc: &mut Vec<(TileId, String, WarpChain, Vec<SlotVal>, u32, u32, Vec<(u32, WarpChain, Vec<[f64; 2]>, String, bool)>)>| {
+        for (depth, &target_child_idx) in path.iter().enumerate() {
+            let tile = &prog.tiles[*cur_tid as usize];
+            let scale = compute_scale_warp(tile, cur_warp);
+            let g = build_geom_warp(prog, tile, cur_warp, depth as u32, scale);
+            let Some(sub) = tile
+                .rule
+                .as_ref()
+                .and_then(|rule| find_sub(rule, cur_slots, uniforms, &mut scratch.locals, &g))
+            else {
+                break;
+            };
+            let mut parent_slots = cur_slots.clone();
+            exec_stmts(&sub.tile_stmts, &mut parent_slots, uniforms, &mut scratch.locals, &g);
+            let part = &prog.partitions[sub.partition_id as usize];
+            let slot_perm = resolve_slot_order(prog, part, sub, &parent_slots, uniforms, &mut scratch.locals, &g);
+            let mut found = None;
+            let mut siblings = Vec::new();
+            for (slot_idx, slot) in part.children.iter().enumerate() {
+                let canon_idx = slot_perm.as_ref().map_or(slot_idx, |sp| sp.get(slot_idx));
+                let child = &part.children[canon_idx];
+                let mut child_slots = parent_slots.clone();
+                let cg = GeomInputs { child_index: slot_idx as u32, ..g };
+                let actions = sub.child_actions.get(child.index as usize);
+                if let Some(act) = actions {
+                    exec_stmts(&act.stmts, &mut child_slots, uniforms, &mut scratch.locals, &cg);
+                }
+                let child_warp = compose_child_warp(
+                    prog,
+                    cur_warp,
+                    slot,
+                    child,
+                    actions,
+                    &child_slots,
+                    uniforms,
+                    &mut scratch.locals,
+                    &cg,
+                    None,
+                );
+                if child.index == target_child_idx && found.is_none() {
+                    found = Some((child.tile_id, child_warp, child_slots));
+                } else {
+                    let sib_tile = &prog.tiles[child.tile_id as usize];
+                    let lbl = match &child.name {
+                        Some(nm) => format!("{}: {nm}", child.index),
+                        None => format!("{}: {}", child.index, sib_tile.name),
+                    };
+                    siblings.push((child.index, child_warp, sib_tile.canonical.clone(), lbl, child.is_peel));
+                }
+            }
+            if let Some((nt, nw, ns)) = found {
+                let part_short = part
+                    .name
+                    .split_once('.')
+                    .map(|(_, p)| p.to_string())
+                    .unwrap_or_else(|| part.name.clone());
+                raw_anc.push((
+                    *cur_tid,
+                    part_short,
+                    cur_warp.clone(),
+                    cur_slots.clone(),
+                    depth as u32,
+                    target_child_idx,
+                    siblings,
+                ));
+                *cur_tid = nt;
+                *cur_warp = nw;
+                *cur_slots = ns;
+            } else {
+                break;
+            }
+        }
+    };
+
+    // 1. Walk explicit focus_stack if non-empty, else BFS from root to find a live warped occurrence
+    if !focus_stack_child_indices.is_empty() {
+        walk_path(
+            focus_stack_child_indices,
+            &mut cur_tid,
+            &mut cur_warp,
+            &mut cur_slots,
+            &mut scratch,
+            &mut raw_ancestors,
+        );
+    } else if prog.tiles[cur_tid as usize].name != focus_tile_name {
+        let mut q = std::collections::VecDeque::new();
+        q.push_back((cur_tid, cur_warp.clone(), cur_slots.clone(), Vec::<u32>::new()));
+        let mut found_path: Option<Vec<u32>> = None;
+        while let Some((tid, w, sl, path)) = q.pop_front() {
+            if prog.tiles[tid as usize].name == focus_tile_name {
+                found_path = Some(path);
+                break;
+            }
+            if path.len() >= 4 {
+                continue;
+            }
+            let tile = &prog.tiles[tid as usize];
+            let scale = compute_scale_warp(tile, &w);
+            let g = build_geom_warp(prog, tile, &w, path.len() as u32, scale);
+            let Some(sub) = tile
+                .rule
+                .as_ref()
+                .and_then(|rule| find_sub(rule, &sl, uniforms, &mut scratch.locals, &g))
+            else {
+                continue;
+            };
+            let mut parent_slots = sl.clone();
+            exec_stmts(&sub.tile_stmts, &mut parent_slots, uniforms, &mut scratch.locals, &g);
+            let part = &prog.partitions[sub.partition_id as usize];
+            for (slot_idx, slot) in part.children.iter().enumerate() {
+                let mut child_slots = parent_slots.clone();
+                let cg = GeomInputs { child_index: slot_idx as u32, ..g };
+                let actions = sub.child_actions.get(slot.index as usize);
+                if let Some(act) = actions {
+                    exec_stmts(&act.stmts, &mut child_slots, uniforms, &mut scratch.locals, &cg);
+                }
+                let child_warp = compose_child_warp(
+                    prog,
+                    &w,
+                    slot,
+                    slot,
+                    actions,
+                    &child_slots,
+                    uniforms,
+                    &mut scratch.locals,
+                    &cg,
+                    None,
+                );
+                let mut next_path = path.clone();
+                next_path.push(slot.index);
+                q.push_back((slot.tile_id, child_warp, child_slots, next_path));
+            }
+        }
+        if let Some(path) = found_path {
+            walk_path(
+                &path,
+                &mut cur_tid,
+                &mut cur_warp,
+                &mut cur_slots,
+                &mut scratch,
+                &mut raw_ancestors,
+            );
+        }
+    }
+
+    let anc_total = raw_ancestors.len();
+    let ancestors: Vec<WarpedAncestorContext> = raw_ancestors
+        .into_iter()
+        .enumerate()
+        .map(|(i, (tid, part_name, warp, slots, depth, focused_child_idx, siblings))| {
+            let t = &prog.tiles[tid as usize];
+            WarpedAncestorContext {
+                rel_depth: -((anc_total - i) as i32),
+                tile_name: t.name.clone(),
+                part_name,
+                warp,
+                canonical: t.canonical.clone(),
+                slots,
+                depth,
+                focused_child_idx,
+                siblings,
+            }
+        })
+        .collect();
+
+    // If `focus_tile_name` still wasn't reached from root, build its standalone intrinsic warp.
+    if prog.tiles[cur_tid as usize].name != focus_tile_name {
+        if let Some(tid) = prog.tiles.iter().position(|t| t.name == focus_tile_name).map(|i| i as TileId) {
+            cur_tid = tid;
+            let tile = &prog.tiles[tid as usize];
+            let mut w = WarpChain::identity();
+            if let Some(ref cw) = tile.curve_warp {
+                w = w.compose_chain(cw);
+            }
+            if let Some(ref tw) = tile.warp {
+                let g = build_geom_warp(prog, tile, &w, 0, 1.0);
+                if let Some(op_chain) = eval_warp_call(tw, tile, &prog.initial_slots, uniforms, &mut scratch.locals, &g) {
+                    w = w.compose_chain(&op_chain);
+                }
+            }
+            cur_warp = w;
+            cur_slots = prog.initial_slots.clone();
+        }
+    }
+
+    // 2. Compute per-child warps for `(focus_tile_name, focus_part_name)`
+    let mut child_warps = Vec::new();
+    let mut has_any_warp = !cur_warp.is_pure_affine();
+    let part_label = format!("{focus_tile_name}.{focus_part_name}");
+    if let Some(part_id) = prog.partitions.iter().position(|p| p.name == part_label) {
+        let tile = &prog.tiles[cur_tid as usize];
+        let part = &prog.partitions[part_id];
+        let scale = compute_scale_warp(tile, &cur_warp);
+        let g = build_geom_warp(prog, tile, &cur_warp, focus_stack_child_indices.len() as u32, scale);
+        let sub_opt = tile
+            .rule
+            .as_ref()
+            .and_then(|rule| find_sub(rule, &cur_slots, uniforms, &mut scratch.locals, &g))
+            .filter(|s| s.partition_id as usize == part_id);
+        let mut parent_slots = cur_slots.clone();
+        if let Some(sub) = sub_opt {
+            exec_stmts(&sub.tile_stmts, &mut parent_slots, uniforms, &mut scratch.locals, &g);
+        }
+        for (slot_idx, slot) in part.children.iter().enumerate() {
+            let mut child_slots = parent_slots.clone();
+            let cg = GeomInputs { child_index: slot_idx as u32, ..g };
+            let actions = sub_opt.and_then(|s| s.child_actions.get(slot.index as usize));
+            if let Some(act) = actions {
+                exec_stmts(&act.stmts, &mut child_slots, uniforms, &mut scratch.locals, &cg);
+            }
+            let cw = compose_child_warp(
+                prog,
+                &cur_warp,
+                slot,
+                slot,
+                actions,
+                &child_slots,
+                uniforms,
+                &mut scratch.locals,
+                &cg,
+                None,
+            );
+            let child_tile = &prog.tiles[slot.tile_id as usize];
+            let has_interior_warp = child_tile.warp.is_some()
+                || actions.and_then(|a| a.warp.as_ref()).is_some();
+            if !cw.is_pure_affine() || has_interior_warp || slot.is_peel {
+                has_any_warp = true;
+            }
+            child_warps.push((slot.index, cw, child_tile.canonical.clone(), has_interior_warp, slot.is_peel));
+        }
+    }
+
+    BlueprintWarpContext {
+        focus_warp: cur_warp,
+        has_any_warp,
+        child_warps,
+        focus_slots: cur_slots,
+        ancestors,
+    }
+}
+
+/// Warp-aware shaded preview evaluator for Blueprint Colors mode.
+/// Preserves curved edges, outer warps (`log_polar`, `perimeter_spiral`, `circle_square`, `bipolar`),
+/// and boundary-fixing interior warps (`swirl`, `pinch`, `wave`) up to `max_depth`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_shaded_preview_warped(
+    prog: &CompiledProgram,
+    uniforms: &[SlotVal],
+    start_tile_name: &str,
+    start_warp: &WarpChain,
+    initial_slots: Option<&[SlotVal]>,
+    start_depth: u32,
+    max_depth: u32,
+    skip_root_child: Option<u32>,
+    max_polys: usize,
+) -> Vec<ShadedPreviewPoly> {
+    let Some(start_tid) = prog.tiles.iter().position(|t| t.name == start_tile_name).map(|i| i as TileId) else {
+        return Vec::new();
+    };
+    let mut scratch = EvalScratch::new(prog.local_count);
+    let mut out = Vec::new();
+
+    struct Node {
+        tile_id: TileId,
+        warp: WarpChain,
+        slots: Vec<SlotVal>,
+        depth: u32,
+        rel_depth: u32,
+        skip_child: Option<u32>,
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(Node {
+        tile_id: start_tid,
+        warp: start_warp.clone(),
+        slots: initial_slots.unwrap_or(&prog.initial_slots).to_vec(),
+        depth: start_depth,
+        rel_depth: 0,
+        skip_child: skip_root_child,
+    });
+
+    while let Some(node) = queue.pop_front() {
+        let tile = &prog.tiles[node.tile_id as usize];
+        let scale = compute_scale_warp(tile, &node.warp);
+        let g = build_geom_warp(prog, tile, &node.warp, node.depth, scale);
+
+        let sub_opt = if node.rel_depth >= max_depth {
+            None
+        } else {
+            tile.rule
+                .as_ref()
+                .and_then(|rule| find_sub(rule, &node.slots, uniforms, &mut scratch.locals, &g))
+        };
+
+        let emit_node = |out: &mut Vec<ShadedPreviewPoly>, scratch: &mut EvalScratch, stopped_no_rule: bool| {
+            let world_poly = sample_warped_boundary(&tile.canonical, &node.warp, 10);
+            let mesh_tris = if !node.warp.is_pure_affine() {
+                scratch.tess_verts.clear();
+                scratch.tess_indices.clear();
+                tessellate_warped_polygon(
+                    &tile.canonical,
+                    &node.warp,
+                    12,
+                    &mut scratch.tess_verts,
+                    &mut scratch.tess_indices,
+                );
+                let verts: Vec<[f64; 2]> = scratch
+                    .tess_verts
+                    .iter()
+                    .map(|v| [v.world_pos[0] as f64, v.world_pos[1] as f64])
+                    .collect();
+                Some((verts, scratch.tess_indices.clone()))
+            } else {
+                None
+            };
+            let leaf_g = GeomInputs { local: tile.canonical_centroid, ..g };
+            let rgba = eval_shade_cpu(&prog.shade, &node.slots, uniforms, &mut scratch.locals, &leaf_g);
+            out.push(ShadedPreviewPoly {
+                tile_id: node.tile_id,
+                polygon: world_poly,
+                mesh_tris,
+                rgba: [rgba[0] as f32, rgba[1] as f32, rgba[2] as f32, rgba[3] as f32],
+                depth: node.rel_depth,
+                stopped_no_rule,
+            });
+        };
+
+        if let Some(sub) = sub_opt {
+            let mut parent_slots = node.slots.clone();
+            exec_stmts(&sub.tile_stmts, &mut parent_slots, uniforms, &mut scratch.locals, &g);
+
+            let part = &prog.partitions[sub.partition_id as usize];
+            let slot_perm = resolve_slot_order(prog, part, sub, &parent_slots, uniforms, &mut scratch.locals, &g);
+
+            if out.len() + queue.len() + part.children.len() > max_polys {
+                emit_node(&mut out, &mut scratch, false);
+                continue;
+            }
+
+            for (slot_idx, slot) in part.children.iter().enumerate() {
+                let canon_idx = slot_perm.as_ref().map_or(slot_idx, |sp| sp.get(slot_idx));
+                let child = &part.children[canon_idx];
+                if node.skip_child == Some(child.index) {
+                    continue;
+                }
+                let mut child_slots = parent_slots.clone();
+                let cg = GeomInputs { child_index: slot_idx as u32, ..g };
+                let actions = sub.child_actions.get(child.index as usize);
+                if let Some(act) = actions {
+                    exec_stmts(&act.stmts, &mut child_slots, uniforms, &mut scratch.locals, &cg);
+                }
+                let child_warp = compose_child_warp(
+                    prog,
+                    &node.warp,
+                    slot,
+                    child,
+                    actions,
+                    &child_slots,
+                    uniforms,
+                    &mut scratch.locals,
+                    &cg,
+                    None,
+                );
+                queue.push_back(Node {
+                    tile_id: child.tile_id,
+                    warp: child_warp,
+                    slots: child_slots,
+                    depth: node.depth + 1,
+                    rel_depth: node.rel_depth + 1,
+                    skip_child: None,
+                });
+            }
+        } else {
+            emit_node(&mut out, &mut scratch, node.rel_depth < max_depth && tile.rule.is_none());
+        }
+    }
+
+    out
+}
+
+// ── Option A: Exact Per-Pixel Inverse Reference Evaluator (Zero-Gap Ground Truth Oracle) ──
+
+/// Signed exterior distance from point `pt` to polygon `poly` (returns `0.0` if inside,
+/// else Euclidean distance to the nearest boundary edge).
+fn poly_exterior_dist(poly: &[[f64; 2]], pt: [f64; 2]) -> f64 {
+    if point_in_polygon(pt, poly) {
+        return 0.0;
+    }
+    let n = poly.len();
+    let mut best_sq = f64::INFINITY;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let len_sq = abx * abx + aby * aby;
+        let t = if len_sq > 1e-18 {
+            (((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = a[0] + t * abx;
+        let py = a[1] + t * aby;
+        let dx = pt[0] - px;
+        let dy = pt[1] - py;
+        best_sq = best_sq.min(dx * dx + dy * dy);
+    }
+    best_sq.sqrt()
+}
+
+fn canonical_bounds(poly: &[[f64; 2]]) -> [f64; 4] {
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for &[x, y] in poly {
+        b[0] = b[0].min(x);
+        b[1] = b[1].min(y);
+        b[2] = b[2].max(x);
+        b[3] = b[3].max(y);
+    }
+    if b[0].is_finite() { b } else { [0.0, 0.0, 1.0, 1.0] }
+}
+
+/// Option A (Exact Per-Pixel Inverse Reference Evaluator):
+///
+/// Evaluates the exact `.frac` color at `world_pt` in `f64` precision by inverting the outer
+/// warp and descending directly through the exact child partition/curve/interior-warp tree
+/// (including arbitrary-depth infinite `peel` shifts) with ZERO mesh tessellation and ZERO
+/// texture quantization.
+///
+/// Returns `Some([r, g, b, a])` for any point inside the root domain, or `None` outside.
+pub fn evaluate_pixel_exact(
+    prog: &CompiledProgram,
+    uniforms: &[SlotVal],
+    cfg: &FastEvalConfig,
+    world_pt: [f64; 2],
+    scratch: &mut EvalScratch,
+) -> Option<[f64; 4]> {
+    // Universal containing-shape clip: Type-2 chart warps NEVER distort the containing tile ∂T!
+    if let Some(clip) = prog.root_clip_shape(uniforms) {
+        if !clip.contains(world_pt) {
+            return None;
+        }
+    }
+    let root_tile = &prog.tiles[prog.root_tile as usize];
+    let root_warp = build_root_warp(prog, uniforms);
+    let is_chart = eval_root_warp_op(prog, uniforms).map_or(false, |op| op.is_chart_warp());
+    let root_bounds = if is_chart {
+        [0.0, 0.0, 1.0, 1.0]
+    } else {
+        canonical_bounds(&root_tile.canonical)
+    };
+    let (root_local, inside_warp) = root_warp.invert_exact(world_pt, root_bounds)?;
+    if !inside_warp {
+        return None;
+    }
+    if root_tile.peel_shifts.is_empty() {
+        if is_chart {
+            // In chart coordinates Ω, the fundamental cell is [0, 1] × [0, 1]
+            if root_local[0] < -1e-5 || root_local[0] > 1.0 + 1e-5 || root_local[1] < -1e-5 || root_local[1] > 1.0 + 1e-5 {
+                return None;
+            }
+        } else if poly_exterior_dist(&root_tile.canonical, root_local) > 1e-5 {
+            return None;
+        }
+    }
+    let slots = prog.initial_slots.clone();
+    descend_pixel_exact(
+        prog,
+        uniforms,
+        cfg,
+        prog.root_tile,
+        &root_warp,
+        root_local,
+        &slots,
+        0,
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn descend_pixel_exact(
+    prog: &CompiledProgram,
+    uniforms: &[SlotVal],
+    cfg: &FastEvalConfig,
+    tile_id: TileId,
+    world_warp: &WarpChain,
+    local_pt: [f64; 2],
+    slots: &[SlotVal],
+    depth: u32,
+    scratch: &mut EvalScratch,
+) -> Option<[f64; 4]> {
+    let tile = &prog.tiles[tile_id as usize];
+    let scale = compute_scale_warp(tile, world_warp);
+    let g = build_geom_warp(prog, tile, world_warp, depth, scale);
+
+    let cutoff_size = cfg.min_size.map(|_| compute_cutoff_size_warp(tile, world_warp, cfg.size_metric));
+    let should_stop = depth >= cfg.max_depth
+        || cfg.min_size.zip(cutoff_size).map_or(false, |(ms, sz)| sz < ms);
+
+    let sub_opt = if should_stop {
+        None
+    } else {
+        tile.rule
+            .as_ref()
+            .and_then(|rule| find_sub(rule, slots, uniforms, &mut scratch.locals, &g))
+    };
+
+    let Some(sub) = sub_opt else {
+        let leaf_g = GeomInputs { local: local_pt, ..g };
+        return Some(eval_shade_cpu(&prog.shade, slots, uniforms, &mut scratch.locals, &leaf_g));
+    };
+
+    let mut parent_slots = slots.to_vec();
+    exec_stmts(&sub.tile_stmts, &mut parent_slots, uniforms, &mut scratch.locals, &g);
+
+    let part = &prog.partitions[sub.partition_id as usize];
+    let slot_perm = resolve_slot_order(prog, part, sub, &parent_slots, uniforms, &mut scratch.locals, &g);
+
+    let parent_dist = poly_exterior_dist(effective_domain_poly(tile, world_warp), local_pt);
+    let mut best_finite: Option<(f64, TileId, WarpChain, [f64; 2], Vec<SlotVal>)> = None;
+    let mut best_peel: Option<(f64, TileId, WarpChain, [f64; 2], Vec<SlotVal>)> = None;
+
+    for (slot_idx, slot) in part.children.iter().enumerate() {
+        let canon_idx = slot_perm.as_ref().map_or(slot_idx, |sp| sp.get(slot_idx));
+        let child = &part.children[canon_idx];
+        let mut child_slots = parent_slots.clone();
+        let cg = GeomInputs { child_index: slot_idx as u32, ..g };
+        let actions = sub.child_actions.get(child.index as usize);
+        if let Some(act) = actions {
+            exec_stmts(&act.stmts, &mut child_slots, uniforms, &mut scratch.locals, &cg);
+        }
+
+        // Local warp from child canonical -> parent canonical
+        let local_child_warp = compose_child_warp(
+            prog,
+            &WarpChain::identity(),
+            slot,
+            child,
+            actions,
+            &child_slots,
+            uniforms,
+            &mut scratch.locals,
+            &cg,
+            None,
+        );
+        let child_tile = &prog.tiles[child.tile_id as usize];
+        let child_dom = effective_domain_poly(child_tile, &local_child_warp);
+        let c_bounds = canonical_bounds(child_dom);
+        let Some((cand_local, _)) = local_child_warp.invert_exact(local_pt, c_bounds) else {
+            continue;
+        };
+
+        let d = poly_exterior_dist(child_dom, cand_local);
+        if child.is_peel {
+            // Accept peel shift when it strictly moves `local_pt` closer to `child_tile.canonical`
+            if d + 1e-9 < parent_dist || (d == 0.0 && parent_dist > 1e-9) {
+                let child_world = world_warp.compose_chain(&local_child_warp);
+                if best_peel.as_ref().map_or(true, |b| d < b.0) {
+                    best_peel = Some((d, child.tile_id, child_world, cand_local, child_slots));
+                }
+            }
+        } else {
+            // Forward-verify residual so non-injective Newton seeds outside the child don't false-match
+            let fwd = local_child_warp.eval(cand_local);
+            let fwd_err = geom::dist(fwd, local_pt);
+            let c_span = (c_bounds[2] - c_bounds[0]).max(c_bounds[3] - c_bounds[1]).max(1e-4);
+            if fwd_err < c_span * 1e-2 {
+                if d == 0.0 {
+                    let child_world = world_warp.compose_chain(&local_child_warp);
+                    return descend_pixel_exact(
+                        prog,
+                        uniforms,
+                        cfg,
+                        child.tile_id,
+                        &child_world,
+                        cand_local,
+                        &child_slots,
+                        depth + 1,
+                        scratch,
+                    );
+                }
+                if best_finite.as_ref().map_or(true, |b| d < b.0) {
+                    let child_world = world_warp.compose_chain(&local_child_warp);
+                    best_finite = Some((d, child.tile_id, child_world, cand_local, child_slots));
+                }
+            }
+        }
+    }
+
+    // Prefer peel if point is outside the finite cell and peel brings it strictly closer,
+    // else pick nearest finite child within boundary seam tolerance (zero seam misses!).
+    if let Some((_, cid, cw, cl, cslots)) = best_peel {
+        if best_finite.as_ref().map_or(true, |bf| bf.0 > 1e-4) {
+            return descend_pixel_exact(prog, uniforms, cfg, cid, &cw, cl, &cslots, depth + 1, scratch);
+        }
+    }
+    if let Some((d, cid, cw, cl, cslots)) = best_finite {
+        if d < 0.05 {
+            return descend_pixel_exact(prog, uniforms, cfg, cid, &cw, cl, &cslots, depth + 1, scratch);
+        }
+    }
+
+    // Fallback: shade parent if a degenerate boundary point escaped every child
+    let leaf_g = GeomInputs { local: local_pt, ..g };
+    Some(eval_shade_cpu(&prog.shade, slots, uniforms, &mut scratch.locals, &leaf_g))
+}
+
+/// Render an exact Option A reference RGBA8 image (`width × height`) over `world_bounds`
+/// `[min_x, min_y, max_x, max_y]`.
+///
+/// Pixels outside the fractal domain receive `[0, 0, 0, 0]` (sentinel alpha = 0); every pixel
+/// inside receives `[r, g, b, 255]` evaluated directly in `f64`.
+pub fn render_reference_option_a_rgba(
+    prog: &CompiledProgram,
+    uniforms: &[SlotVal],
+    cfg: &FastEvalConfig,
+    world_bounds: [f64; 4],
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut scratch = EvalScratch::new(prog.local_count);
+    let [min_x, min_y, max_x, max_y] = world_bounds;
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    for py in 0..height {
+        // Match GPU top-down image coordinates (py = 0 is top = max_y)
+        let wy = max_y - ((py as f64 + 0.5) / height as f64) * bh;
+        for px in 0..width {
+            let wx = min_x + ((px as f64 + 0.5) / width as f64) * bw;
+            if let Some(rgba) = evaluate_pixel_exact(prog, uniforms, cfg, [wx, wy], &mut scratch) {
+                let idx = ((py as usize) * (width as usize) + (px as usize)) * 4;
+                out[idx] = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 1] = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 2] = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 3] = (rgba[3].clamp(0.0, 1.0) * 255.0).round().max(1.0) as u8;
+            }
+        }
+    }
     out
 }

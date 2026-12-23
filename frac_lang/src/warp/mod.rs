@@ -223,13 +223,180 @@ fn c_conj(a: [f64; 2]) -> [f64; 2] {
 #[inline]
 fn c_tanh(z: [f64; 2]) -> [f64; 2] {
     // tanh(x + iy) = (sinh(2x) + i sin(2y)) / (cosh(2x) + cos(2y))
+    // Clamp denominator away from the simple poles at (0, ±pi/2) so Blueprint/GPU never see 1e15/NaN.
     let x2 = (2.0 * z[0]).clamp(-30.0, 30.0);
     let y2 = 2.0 * z[1];
     let denom = x2.cosh() + y2.cos();
-    if denom.abs() < 1e-18 {
-        [z[0].signum(), 0.0]
-    } else {
-        [x2.sinh() / denom, y2.sin() / denom]
+    let safe_denom = denom.max(1e-3);
+    let rx = (x2.sinh() / safe_denom).clamp(-12.0, 12.0);
+    let ry = (y2.sin() / safe_denom).clamp(-12.0, 12.0);
+    [rx, ry]
+}
+
+/// Universal containing boundary shape `∂T` used to clip Type-2 coordinate charts
+/// (`log_polar`, `polar`, `bipolar`, etc.) without ever distorting the tile's outer perimeter.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipShape {
+    /// Exact mathematical circle `(center, radius)`.
+    Circle { center: [f64; 2], radius: f64 },
+    /// Closed CCW polygon (or densely sampled curved-edge boundary loop).
+    Polygon(Vec<[f64; 2]>),
+}
+
+impl ClipShape {
+    /// Build the exact `ClipShape` for any tile (exact circle, curved-edge loop, or polygon).
+    pub fn from_tile(
+        canonical: &[[f64; 2]],
+        edge_curves: &[CurveEdge],
+        circle: Option<([f64; 2], f64)>,
+    ) -> Self {
+        if let Some((center, radius)) = circle {
+            return ClipShape::Circle { center, radius: radius.abs().max(1e-4) };
+        }
+        if !edge_curves.is_empty() && edge_curves.iter().any(|e| !e.is_straight()) {
+            let mut pts = Vec::new();
+            let segs_per_edge = (64usize / edge_curves.len().max(1)).clamp(4, 16);
+            for e in edge_curves {
+                let n = if e.is_straight() { 1 } else { segs_per_edge };
+                for k in 0..n {
+                    pts.push(e.eval(k as f64 / n as f64));
+                }
+            }
+            return ClipShape::Polygon(pts);
+        }
+        ClipShape::Polygon(canonical.to_vec())
+    }
+
+    /// Exact point-in-shape containment test in `f64`.
+    pub fn contains(&self, pt: [f64; 2]) -> bool {
+        match self {
+            ClipShape::Circle { center, radius } => {
+                let dx = pt[0] - center[0];
+                let dy = pt[1] - center[1];
+                dx * dx + dy * dy <= (radius + 1e-9) * (radius + 1e-9)
+            }
+            ClipShape::Polygon(poly) => {
+                let n = poly.len();
+                if n < 3 {
+                    return false;
+                }
+                // Boundary edge tolerance first so points right on ∂T always count as inside
+                for i in 0..n {
+                    let a = poly[i];
+                    let b = poly[(i + 1) % n];
+                    let abx = b[0] - a[0];
+                    let aby = b[1] - a[1];
+                    let len_sq = abx * abx + aby * aby;
+                    let t = if len_sq > 1e-18 {
+                        (((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let dx = pt[0] - (a[0] + t * abx);
+                    let dy = pt[1] - (a[1] + t * aby);
+                    if dx * dx + dy * dy <= 1e-16 {
+                        return true;
+                    }
+                }
+                let mut inside = false;
+                let mut j = n - 1;
+                for i in 0..n {
+                    let (xi, yi) = (poly[i][0], poly[i][1]);
+                    let (xj, yj) = (poly[j][0], poly[j][1]);
+                    if ((yi > pt[1]) != (yj > pt[1]))
+                        && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi)
+                    {
+                        inside = !inside;
+                    }
+                    j = i;
+                }
+                inside
+            }
+        }
+    }
+
+    /// Exact axis-aligned bounding box `[min_x, min_y, max_x, max_y]`.
+    pub fn bounds(&self) -> [f64; 4] {
+        match self {
+            ClipShape::Circle { center, radius } => [
+                center[0] - radius,
+                center[1] - radius,
+                center[0] + radius,
+                center[1] + radius,
+            ],
+            ClipShape::Polygon(poly) => {
+                let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for &[x, y] in poly {
+                    b[0] = b[0].min(x);
+                    b[1] = b[1].min(y);
+                    b[2] = b[2].max(x);
+                    b[3] = b[3].max(y);
+                }
+                if b[0].is_finite() { b } else { [0.0, 0.0, 1.0, 1.0] }
+            }
+        }
+    }
+
+    /// Center and maximum distance from center to any boundary point.
+    pub fn center_and_max_radius(&self) -> ([f64; 2], f64) {
+        match self {
+            ClipShape::Circle { center, radius } => (*center, *radius),
+            ClipShape::Polygon(poly) => {
+                if poly.is_empty() {
+                    return ([0.5, 0.5], 0.5);
+                }
+                let c = geom::interior_point(poly);
+                let mut r_max = 0.0_f64;
+                for &p in poly {
+                    r_max = r_max.max(geom::dist(p, c));
+                }
+                (c, r_max.max(1e-4))
+            }
+        }
+    }
+
+    /// Sample `samples` evenly spaced points along the closed boundary `∂T`.
+    pub fn sample_boundary(&self, samples: usize) -> Vec<[f64; 2]> {
+        let n = samples.max(16);
+        match self {
+            ClipShape::Circle { center, radius } => (0..n)
+                .map(|i| {
+                    let ang = std::f64::consts::TAU * (i as f64 / n as f64);
+                    [center[0] + radius * ang.cos(), center[1] + radius * ang.sin()]
+                })
+                .collect(),
+            ClipShape::Polygon(poly) => {
+                let m = poly.len();
+                if m < 2 {
+                    return poly.clone();
+                }
+                let mut cum = Vec::with_capacity(m + 1);
+                cum.push(0.0_f64);
+                let mut total = 0.0_f64;
+                for i in 0..m {
+                    total += geom::dist(poly[i], poly[(i + 1) % m]);
+                    cum.push(total);
+                }
+                if total < 1e-12 {
+                    return poly.clone();
+                }
+                let mut out = Vec::with_capacity(n);
+                for k in 0..n {
+                    let target = (k as f64 / n as f64) * total;
+                    let mut ei = m - 1;
+                    for i in 0..m {
+                        if target <= cum[i + 1] + 1e-12 {
+                            ei = i;
+                            break;
+                        }
+                    }
+                    let seg = (cum[ei + 1] - cum[ei]).max(1e-12);
+                    let t = ((target - cum[ei]) / seg).clamp(0.0, 1.0);
+                    out.push(geom::lerp(poly[ei], poly[(ei + 1) % m], t));
+                }
+                out
+            }
+        }
     }
 }
 
@@ -282,11 +449,47 @@ pub enum WarpOp {
         twist: f64,
         origin: [f64; 2],
     },
-    /// Smooth radial vortex swirl around `origin`.
+    /// Watertight boundary-fixing radial vortex swirl inside `boundary` around `origin`.
+    /// Every point on `∂boundary` maps strictly to itself (`W(p) = p`), guaranteeing zero gaps.
     Swirl {
         strength: f64,
         falloff: f64,
         origin: [f64; 2],
+        boundary: Vec<[f64; 2]>,
+    },
+    /// Watertight boundary-fixing radial pinch/bulge lens inside `boundary` around `origin`.
+    /// `strength > 0` bulges outward (fisheye), `strength < 0` pinches inward; `W(p) = p` on `∂boundary`.
+    Pinch {
+        strength: f64,
+        origin: [f64; 2],
+        boundary: Vec<[f64; 2]>,
+    },
+    /// Watertight boundary-fixing angular ripple/wave inside `boundary`.
+    /// Guaranteed bijective with `W(p) = p` identically on `∂boundary`.
+    Wave {
+        strength: f64,
+        freq: f64,
+        phase: f64,
+        origin: [f64; 2],
+        boundary: Vec<[f64; 2]>,
+    },
+    /// Boundary-preserving logarithmic spiral map on any closed curved-edge loop `edges`:
+    ///
+    /// - `u = 0`: lies **exact** on `∂T` (a square stays a square, a circle-square stays a circle-square!).
+    /// - `u >= 0`: scales exponentially inward `r_scale = exp(-growth * u)` while twisting along
+    ///   the perimeter by `turns * u`.
+    /// - Seamless under rightward `peel (1.0, 0.0)` (`u -> u + 1`) all the way to `u -> +∞` with ZERO center hole!
+    /// - `core_roundness in [0, 1]` optionally transitions the inner spiral toward a pure circle as `u -> +∞`.
+    PerimeterSpiral {
+        edges: Vec<CurveEdge>,
+        cum_lengths: Vec<f64>,
+        total_length: f64,
+        center: [f64; 2],
+        mean_radius: f64,
+        turns: f64,
+        growth: f64,
+        core_roundness: f64,
+        angle_offset: f64,
     },
     /// Transfinite Coons patch mapping `[0, 1]^2` bijectively onto any curvilinear quad
     /// bounded by 4 curves (`bottom` u:0->1, `right` v:0->1, `top` u:0->1, `left` v:0->1).
@@ -304,6 +507,14 @@ pub enum WarpOp {
         e0: CurveEdge,
         e1: CurveEdge,
         e2: CurveEdge,
+    },
+    /// Star-shaped radial boundary-conforming warp for ANY curvilinear N-gon (`N >= 3`),
+    /// mapping the straight canonical N-gon bijectively onto the curved boundary loop `edges`
+    /// while matching every arc and straight edge to machine precision (`< 1e-14`).
+    CurvedNgon {
+        canonical: Vec<[f64; 2]>,
+        center: [f64; 2],
+        edges: Vec<CurveEdge>,
     },
     /// Smooth perimeter-parallel radial map on any closed curved-edge loop `edges`
     /// (for example, 3/4 circle + 1/4 square!):
@@ -337,6 +548,43 @@ impl WarpOp {
             c: [1.0, 0.0],
             d: [-center[0], center[1]], // -conj(center)
             conj: true,
+        }
+    }
+
+    /// Construct a `PerimeterSpiral` warp from a closed loop of `CurveEdge`s.
+    pub fn perimeter_spiral(
+        edges: Vec<CurveEdge>,
+        center: [f64; 2],
+        turns: f64,
+        growth: f64,
+        core_roundness: f64,
+        angle_offset: f64,
+    ) -> Self {
+        let mut cum_lengths = Vec::with_capacity(edges.len() + 1);
+        cum_lengths.push(0.0);
+        let mut total = 0.0;
+        let mut r_sum = 0.0;
+        let mut r_cnt = 0usize;
+        for e in &edges {
+            total += e.approx_length();
+            cum_lengths.push(total);
+            for k in 0..4 {
+                let p = e.eval(k as f64 / 4.0);
+                r_sum += geom::dist(p, center);
+                r_cnt += 1;
+            }
+        }
+        let mean_radius = if r_cnt > 0 { (r_sum / r_cnt as f64).max(1e-6) } else { 1.0 };
+        WarpOp::PerimeterSpiral {
+            edges,
+            cum_lengths,
+            total_length: total.max(1e-12),
+            center,
+            mean_radius,
+            turns,
+            growth: growth.abs().max(0.05),
+            core_roundness: core_roundness.clamp(0.0, 1.0),
+            angle_offset,
         }
     }
 
@@ -427,14 +675,89 @@ impl WarpOp {
                 let t = c_tanh(w);
                 [origin[0] + focus * t[0], origin[1] + focus * t[1]]
             }
-            WarpOp::Swirl { strength, falloff, origin } => {
-                let dx = p[0] - origin[0];
-                let dy = p[1] - origin[1];
-                let r2 = dx * dx + dy * dy;
-                let inv_f2 = 1.0 / (falloff.abs().max(1e-6)).powi(2);
-                let ang = strength * (-r2 * inv_f2).exp();
-                let (s, c) = ang.sin_cos();
-                [origin[0] + dx * c - dy * s, origin[1] + dx * s + dy * c]
+            WarpOp::Swirl { strength, falloff, origin, boundary } => {
+                if strength.abs() < 1e-12 {
+                    return p;
+                }
+                let f = falloff.abs().max(0.08);
+                let inv_f2 = 1.0 / (f * f);
+                let e1 = (-inv_f2).exp();
+                let denom = (1.0 - e1).max(1e-12);
+                eval_boundary_fixing_disk_warp(boundary, *origin, p, |q| {
+                    let r2 = (q[0] * q[0] + q[1] * q[1]).min(1.0);
+                    let w = (((-r2 * inv_f2).exp() - e1) / denom).max(0.0);
+                    let ang = strength * w;
+                    let (s, c) = ang.sin_cos();
+                    [q[0] * c - q[1] * s, q[0] * s + q[1] * c]
+                })
+            }
+            WarpOp::Pinch { strength, origin, boundary } => {
+                if strength.abs() < 1e-12 {
+                    return p;
+                }
+                let alpha = (-strength).clamp(-4.0, 4.0).exp();
+                eval_boundary_fixing_disk_warp(boundary, *origin, p, |q| {
+                    let r = (q[0] * q[0] + q[1] * q[1]).sqrt();
+                    if r < 1e-12 || r >= 1.0 - 1e-12 {
+                        return q;
+                    }
+                    let r_new = r.powf(alpha).min(1.0);
+                    let s = r_new / r;
+                    [q[0] * s, q[1] * s]
+                })
+            }
+            WarpOp::Wave { strength, freq, phase, origin, boundary } => {
+                if strength.abs() < 1e-12 {
+                    return p;
+                }
+                eval_boundary_fixing_disk_warp(boundary, *origin, p, |q| {
+                    let r = (q[0] * q[0] + q[1] * q[1]).sqrt();
+                    if r < 1e-12 || r >= 1.0 - 1e-12 {
+                        return q;
+                    }
+                    // Strictly zero at r=1, smooth angular ripple guaranteed bijective for any strength.
+                    let env = 1.0 - r * r;
+                    let ang = strength * env * (freq * std::f64::consts::TAU * r + phase).sin();
+                    let (s, c) = ang.sin_cos();
+                    [q[0] * c - q[1] * s, q[0] * s + q[1] * c]
+                })
+            }
+            WarpOp::PerimeterSpiral {
+                edges,
+                cum_lengths,
+                total_length,
+                center,
+                mean_radius,
+                turns,
+                growth,
+                core_roundness,
+                angle_offset,
+            } => {
+                if edges.is_empty() {
+                    return p;
+                }
+                // u = 0 -> exact outer tile boundary, u -> +inf (rightward peel) -> exact center!
+                let r_scale = (-growth * p[0]).clamp(-18.0, 4.0).exp();
+                let v = (p[1] + turns * p[0] + angle_offset / std::f64::consts::TAU).rem_euclid(1.0);
+                let target_s = v * total_length;
+                let mut edge_idx = edges.len() - 1;
+                for i in 0..edges.len() {
+                    if target_s <= cum_lengths[i + 1] + 1e-12 {
+                        edge_idx = i;
+                        break;
+                    }
+                }
+                let seg_len = (cum_lengths[edge_idx + 1] - cum_lengths[edge_idx]).max(1e-12);
+                let local_t = ((target_s - cum_lengths[edge_idx]) / seg_len).clamp(0.0, 1.0);
+                let perim = edges[edge_idx].eval(local_t);
+                let rel = [perim[0] - center[0], perim[1] - center[1]];
+                let r_perim = (rel[0] * rel[0] + rel[1] * rel[1]).sqrt().max(1e-12);
+                // At r_scale = 1 (u = 0), blend = 0 -> EXACT outer tile boundary!
+                // As r_scale -> 0 (inner spiral), blend -> core_roundness -> smooth circular spiral!
+                let blend = *core_roundness * (1.0 - r_scale.clamp(0.0, 1.0));
+                let eff_r = (r_perim * (1.0 - blend) + mean_radius * blend) * r_scale;
+                let scale = eff_r / r_perim;
+                [center[0] + rel[0] * scale, center[1] + rel[1] * scale]
             }
             WarpOp::CoonsQuad { bottom, right, top, left } => {
                 let u = p[0];
@@ -505,6 +828,51 @@ impl WarpOp {
                 }
                 out
             }
+            WarpOp::CurvedNgon { canonical, center, edges } => {
+                let n = canonical.len();
+                if n < 3 || edges.len() != n {
+                    return p;
+                }
+                let dx = p[0] - center[0];
+                let dy = p[1] - center[1];
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < 1e-12 {
+                    return *center;
+                }
+                let dir = [dx / dist, dy / dist];
+                // Find the canonical edge intersected by ray `center + t * dir` (`t > 0`)
+                let mut best_t = f64::INFINITY;
+                let mut best_edge = 0usize;
+                let mut best_s = 0.0_f64;
+                for i in 0..n {
+                    let a = canonical[i];
+                    let b = canonical[(i + 1) % n];
+                    let abx = b[0] - a[0];
+                    let aby = b[1] - a[1];
+                    let denom = dir[0] * aby - dir[1] * abx;
+                    if denom.abs() < 1e-14 {
+                        continue;
+                    }
+                    let qx = a[0] - center[0];
+                    let qy = a[1] - center[1];
+                    let t = (qx * aby - qy * abx) / denom;
+                    let s = (qx * dir[1] - qy * dir[0]) / denom;
+                    if t > 1e-12 && s >= -1e-7 && s <= 1.0 + 1e-7 && t < best_t {
+                        best_t = t;
+                        best_edge = i;
+                        best_s = s.clamp(0.0, 1.0);
+                    }
+                }
+                if !best_t.is_finite() || best_t < 1e-12 {
+                    return p;
+                }
+                let rho = (dist / best_t).clamp(0.0, 1.5);
+                let curved_b = edges[best_edge].eval(best_s);
+                [
+                    center[0] + rho * (curved_b[0] - center[0]),
+                    center[1] + rho * (curved_b[1] - center[1]),
+                ]
+            }
             WarpOp::RadialPerimeter {
                 edges,
                 cum_lengths,
@@ -551,6 +919,264 @@ impl WarpOp {
                 }
                 [center[0] + dx, center[1] + dy]
             }
+        }
+    }
+
+    /// Universal pulled-back boundary curve `W^{-1}(∂T)` in unwarped `(u, v)` coordinates for
+    /// ANY containing shape `clip` (`ClipShape::Circle` or `ClipShape::Polygon`) and ANY
+    /// analytically invertible chart warp (`LogPolar`, `PerimeterSpiral`, `Polar`, `Bipolar`).
+    ///
+    /// Returns `(continuous_unwrapped_polyline, max_u)`:
+    /// - For periodic-`v` warps, the polyline is smoothly unwrapped across `v ∈ R` so repeating it
+    ///   at integer shifts `(0, k)` tiles the infinite unwrapped cylinder with ZERO broken seams!
+    /// - For non-periodic warps, returns the closed boundary loop in `(u, v)` space.
+    pub fn boundary_uv_curve_continuous(
+        &self,
+        clip: &ClipShape,
+        samples: usize,
+    ) -> Option<(Vec<[f64; 2]>, f64)> {
+        if !self.is_chart_warp() {
+            return None;
+        }
+        let pts = clip.sample_boundary(samples.max(96));
+        if pts.len() < 3 {
+            return None;
+        }
+        let periodic_v = self.is_periodic_v();
+        let mut curve = Vec::with_capacity(pts.len() + 1);
+        let mut max_u = f64::NEG_INFINITY;
+        let mut prev_v: Option<f64> = None;
+
+        for k in 0..=pts.len() {
+            let wp = pts[k % pts.len()];
+            let Some(([u, v_raw], _)) = self.invert_analytic(wp) else {
+                continue;
+            };
+            if !u.is_finite() || !v_raw.is_finite() {
+                continue;
+            }
+            max_u = max_u.max(u);
+            let v = if periodic_v {
+                if let Some(pv) = prev_v {
+                    let dv = (v_raw - pv.rem_euclid(1.0) + 0.5).rem_euclid(1.0) - 0.5;
+                    pv + dv
+                } else {
+                    v_raw.rem_euclid(1.0)
+                }
+            } else {
+                v_raw
+            };
+            prev_v = Some(v);
+            curve.push([u, v]);
+        }
+        if curve.len() < 2 || !max_u.is_finite() {
+            return None;
+        }
+        Some((curve, max_u))
+    }
+
+    /// Returns `true` if this warp is a strictly boundary-fixing interior deformation (Type 1: `T -> T`, `W|_∂T = id`).
+    pub fn is_interior_warp(&self) -> bool {
+        matches!(self, WarpOp::Swirl { .. } | WarpOp::Pinch { .. } | WarpOp::Wave { .. })
+    }
+
+    /// Returns `true` if this warp is an intrinsic coordinate chart (Type 2: `Ω -> R^2`)
+    /// rather than a boundary-fixing interior deformation (Type 1: `T -> T`).
+    pub fn is_chart_warp(&self) -> bool {
+        matches!(
+            self,
+            WarpOp::LogPolar { .. }
+                | WarpOp::PerimeterSpiral { .. }
+                | WarpOp::RadialPerimeter { .. }
+                | WarpOp::Polar { .. }
+                | WarpOp::Bipolar { .. }
+        )
+    }
+
+    /// Returns `true` if the `v` coordinate of this warp wraps periodically with period 1 (`v ∈ S^1`).
+    pub fn is_periodic_v(&self) -> bool {
+        match self {
+            WarpOp::LogPolar { strip_angle, .. } => {
+                (strip_angle.abs() - std::f64::consts::TAU).abs() < 1e-3
+            }
+            WarpOp::PerimeterSpiral { .. }
+            | WarpOp::RadialPerimeter { .. } => true,
+            WarpOp::Polar { a0, a1, .. } => {
+                ((a1 - a0).abs() - std::f64::consts::TAU).abs() < 1e-3
+            }
+            WarpOp::Bipolar { scale_v, .. } => {
+                (scale_v.abs() - std::f64::consts::PI).abs() < 1e-3
+            }
+            _ => false,
+        }
+    }
+
+    /// Exact analytical inverse `world_xy -> (uv, inside_domain)` for chart warps,
+    /// affine/Möbius warps, and boundary-fixing interior warps (`Swirl`, `Pinch`).
+    /// Returns `None` only for warps requiring numerical inversion (`CoonsQuad`, `CurvedTri`, `Wave`).
+    pub fn invert_analytic(&self, world: [f64; 2]) -> Option<([f64; 2], bool)> {
+        let tau = std::f64::consts::TAU;
+        match self {
+            WarpOp::Affine(m) => {
+                let det = m[0] * m[4] - m[1] * m[3];
+                if det.abs() < 1e-14 {
+                    return None;
+                }
+                let dx = world[0] - m[2];
+                let dy = world[1] - m[5];
+                Some(([(m[4] * dx - m[1] * dy) / det, (-m[3] * dx + m[0] * dy) / det], true))
+            }
+            WarpOp::Mobius { a, b, c, d, conj } => {
+                // z = (a * w + b) / (c * w + d) => w = (d * z - b) / (-c * z + a)
+                let num = c_add(c_mul(*d, world), [-b[0], -b[1]]);
+                let den = c_add(c_mul([-c[0], -c[1]], world), *a);
+                let mut w = c_div(num, den);
+                if *conj {
+                    w = c_conj(w);
+                }
+                Some((w, w[0].is_finite() && w[1].is_finite()))
+            }
+            WarpOp::Swirl { strength, falloff, origin, boundary } => {
+                if strength.abs() < 1e-12 {
+                    return Some((world, true));
+                }
+                let inv = WarpOp::Swirl {
+                    strength: -*strength,
+                    falloff: *falloff,
+                    origin: *origin,
+                    boundary: boundary.clone(),
+                };
+                Some((inv.eval(world), true))
+            }
+            WarpOp::Pinch { strength, origin, boundary } => {
+                if strength.abs() < 1e-12 {
+                    return Some((world, true));
+                }
+                let inv = WarpOp::Pinch {
+                    strength: -*strength,
+                    origin: *origin,
+                    boundary: boundary.clone(),
+                };
+                Some((inv.eval(world), true))
+            }
+            WarpOp::LogPolar { turns, growth, strip_angle, radial_offset, angle_offset, origin } => {
+                if growth.abs() < 1e-9 || strip_angle.abs() < 1e-9 {
+                    return None;
+                }
+                let dx = world[0] - origin[0];
+                let dy = world[1] - origin[1];
+                let r = (dx * dx + dy * dy).sqrt();
+                let u = (r.max(1e-12).ln() - radial_offset) / growth;
+                let ang = dy.atan2(dx);
+                let v = ((ang - angle_offset - tau * turns * u) / strip_angle).rem_euclid(1.0);
+                let inside = if *growth < 0.0 { u >= -1e-6 } else { u <= 1.0 + 1e-6 };
+                Some(([u, v], inside))
+            }
+            WarpOp::PerimeterSpiral {
+                edges,
+                cum_lengths,
+                total_length,
+                center,
+                mean_radius,
+                turns,
+                growth,
+                core_roundness,
+                angle_offset,
+            } => {
+                let g = growth.abs().max(1e-9);
+                let dx = world[0] - center[0];
+                let dy = world[1] - center[1];
+                let r = (dx * dx + dy * dy).sqrt();
+                if r < 1e-12 {
+                    return Some(([18.0 / g, 0.0], true));
+                }
+                let dir = [dx / r, dy / r];
+                let (r_perim, v_perim) =
+                    ray_intersect_curve_loop(edges, cum_lengths, *total_length, *center, dir)?;
+                let inside = r <= r_perim + 1e-9;
+                // Solve eff_r(s) = (r_perim*(1 - c*(1-s)) + mean_radius*c*(1-s))*s = r
+                // <=> a*s^2 + b*s - r = 0 via numerically exact Citardauq formula.
+                let c = *core_roundness;
+                let a = c * (r_perim - *mean_radius);
+                let b = r_perim * (1.0 - c) + *mean_radius * c;
+                let disc = (b * b + 4.0 * a * r).max(0.0).sqrt();
+                let s = ((2.0 * r) / (b + disc).max(1e-12)).clamp(1e-12, 1.0 + 1e-6);
+                let u = (-s.ln() / g).max(0.0);
+                let v = (v_perim - turns * u - angle_offset / tau).rem_euclid(1.0);
+                Some(([u, v], inside))
+            }
+            WarpOp::RadialPerimeter {
+                edges,
+                cum_lengths,
+                total_length,
+                center,
+                mean_radius,
+                core_roundness,
+                twist,
+            } => {
+                let dx = world[0] - center[0];
+                let dy = world[1] - center[1];
+                let r = (dx * dx + dy * dy).sqrt();
+                if r < 1e-12 {
+                    return Some(([0.0, 0.0], true));
+                }
+                let base_ang = dy.atan2(dx);
+                let c = *core_roundness;
+                let mut u = 0.5_f64;
+                let mut v_perim = 0.0_f64;
+                let mut r_perim = 1.0_f64;
+                let iters = if twist.abs() > 1e-9 { 8 } else { 1 };
+                for _ in 0..iters {
+                    let ang = base_ang - twist * (1.0 - u);
+                    let dir = [ang.cos(), ang.sin()];
+                    let (rp, vp) =
+                        ray_intersect_curve_loop(edges, cum_lengths, *total_length, *center, dir)?;
+                    r_perim = rp;
+                    v_perim = vp;
+                    let a = c * (r_perim - *mean_radius);
+                    let b = r_perim * (1.0 - c) + *mean_radius * c;
+                    let disc = (b * b + 4.0 * a * r).max(0.0).sqrt();
+                    u = (2.0 * r) / (b + disc).max(1e-12);
+                }
+                let inside = u <= 1.0 + 1e-7 && r <= r_perim + 1e-7;
+                Some(([u.clamp(0.0, 1.0), v_perim], inside))
+            }
+            WarpOp::Polar { r0, r1, a0, a1, origin } => {
+                let dr = r1 - r0;
+                let da = a1 - a0;
+                if dr.abs() < 1e-9 || da.abs() < 1e-9 {
+                    return None;
+                }
+                let dx = world[0] - origin[0];
+                let dy = world[1] - origin[1];
+                let r = (dx * dx + dy * dy).sqrt();
+                let u = (r - r0) / dr;
+                let ang = dy.atan2(dx);
+                let v = ((ang - a0).rem_euclid(tau)) / da;
+                let inside = u >= -1e-6 && u <= 1.0 + 1e-6 && v >= -1e-6 && v <= 1.0 + 1e-6;
+                Some(([u, v], inside))
+            }
+            WarpOp::Bipolar { focus, scale_u, scale_v, twist, origin } => {
+                if focus.abs() < 1e-9 || scale_u.abs() < 1e-9 || scale_v.abs() < 1e-9 {
+                    return None;
+                }
+                // z = (world - origin) / focus; w = atanh(z) = 0.5 * ln((1+z)/(1-z))
+                let z = [(world[0] - origin[0]) / focus, (world[1] - origin[1]) / focus];
+                let num = [1.0 + z[0], z[1]];
+                let den = [1.0 - z[0], -z[1]];
+                let q = c_div(num, den);
+                let mag = (q[0] * q[0] + q[1] * q[1]).sqrt().max(1e-18);
+                let w = [0.5 * mag.ln(), 0.5 * q[1].atan2(q[0])];
+                // Un-rotate by -twist
+                let (st, ct) = (-twist).sin_cos();
+                let du = w[0] * ct - w[1] * st;
+                let dv = w[0] * st + w[1] * ct;
+                let u = du / scale_u + 0.5;
+                let v = dv / scale_v + 0.5;
+                let inside = u >= -1e-6 && u <= 1.0 + 1e-6 && v >= -1e-6 && v <= 1.0 + 1e-6;
+                Some(([u, v], inside))
+            }
+            _ => None,
         }
     }
 
@@ -744,6 +1370,28 @@ impl WarpChain {
         }
     }
 
+    /// Compute local differential metrics ignoring trailing boundary-fixing interior warps
+    /// (`Swirl`, `Pinch`, `Wave`), so two adjacent tiles sharing a boundary edge always measure
+    /// consistent boundary size even when one has a strong interior swirl and the other does not.
+    pub fn boundary_diff_metrics(&self, p: [f64; 2]) -> DiffMetrics {
+        match self {
+            WarpChain::Affine(_) => self.diff_metrics(p),
+            WarpChain::Chain(ops) => {
+                let mut end = ops.len();
+                while end > 0 && ops[end - 1].is_interior_warp() {
+                    end -= 1;
+                }
+                if end == ops.len() {
+                    self.diff_metrics(p)
+                } else if end == 0 {
+                    WarpChain::identity().diff_metrics(p)
+                } else {
+                    WarpChain::Chain(ops[..end].to_vec()).diff_metrics(p)
+                }
+            }
+        }
+    }
+
     /// Compute local differential metrics (`scale`, `stretch`, `shear`, `orientation`, singular values)
     /// from the 2×2 Jacobian at `p`.
     pub fn diff_metrics(&self, p: [f64; 2]) -> DiffMetrics {
@@ -840,6 +1488,399 @@ impl WarpChain {
             [min_x, min_y, max_x, max_y]
         }
     }
+
+    /// Invert `world_pt -> local_pt` such that `self.eval(local_pt) ≈ world_pt`.
+    ///
+    /// Uses exact 2×2 matrix inverse for `WarpChain::Affine`, and damped Newton-Raphson
+    /// (with multi-start grid fallback inside `domain_bounds` `[min_x, min_y, max_x, max_y]`)
+    /// for general non-affine chains. Returns `Some(local_pt)` when residual `< tol`.
+    pub fn invert(
+        &self,
+        world_pt: [f64; 2],
+        domain_bounds: [f64; 4],
+        initial_guess: Option<[f64; 2]>,
+    ) -> Option<[f64; 2]> {
+        match self {
+            WarpChain::Affine(m) => {
+                let det = m[0] * m[4] - m[1] * m[3];
+                if det.abs() < 1e-14 {
+                    return None;
+                }
+                let dx = world_pt[0] - m[2];
+                let dy = world_pt[1] - m[5];
+                Some([(m[4] * dx - m[1] * dy) / det, (-m[3] * dx + m[0] * dy) / det])
+            }
+            WarpChain::Chain(_) => {
+                let [min_x, min_y, max_x, max_y] = domain_bounds;
+                let w = (max_x - min_x).max(1e-6);
+                let h = (max_y - min_y).max(1e-6);
+
+                let try_newton = |start: [f64; 2]| -> Option<([f64; 2], f64)> {
+                    let mut p = start;
+                    let mut cur = self.eval(p);
+                    let mut err = geom::dist(cur, world_pt);
+                    if !err.is_finite() {
+                        return None;
+                    }
+                    for _ in 0..16 {
+                        if err < 1e-8 {
+                            return Some((p, err));
+                        }
+                        let [j00, j01, j10, j11] = self.jacobian(p);
+                        let det = j00 * j11 - j01 * j10;
+                        if det.abs() < 1e-14 || !det.is_finite() {
+                            break;
+                        }
+                        let rx = world_pt[0] - cur[0];
+                        let ry = world_pt[1] - cur[1];
+                        let du = (j11 * rx - j01 * ry) / det;
+                        let dv = (-j10 * rx + j00 * ry) / det;
+                        if !du.is_finite() || !dv.is_finite() {
+                            break;
+                        }
+                        // Backtracking line search
+                        let mut step = 1.0;
+                        let mut accepted = false;
+                        for _ in 0..6 {
+                            let cand = [p[0] + step * du, p[1] + step * dv];
+                            let fcand = self.eval(cand);
+                            let cerr = geom::dist(fcand, world_pt);
+                            if cerr.is_finite() && cerr < err {
+                                p = cand;
+                                cur = fcand;
+                                err = cerr;
+                                accepted = true;
+                                break;
+                            }
+                            step *= 0.5;
+                        }
+                        if !accepted {
+                            break;
+                        }
+                    }
+                    Some((p, err))
+                };
+
+                let mut best: Option<([f64; 2], f64)> = None;
+                let update_best = |best: &mut Option<([f64; 2], f64)>, start: [f64; 2]| {
+                    if let Some((pt, err)) = try_newton(start) {
+                        if best.map_or(true, |(_, be)| err < be) {
+                            *best = Some((pt, err));
+                        }
+                    }
+                };
+
+                if let Some(g) = initial_guess {
+                    update_best(&mut best, g);
+                    if let Some((pt, err)) = best {
+                        if err < 1e-6 {
+                            return Some(pt);
+                        }
+                    }
+                }
+
+                // Multi-start 5x5 grid in domain_bounds so periodic warps (LogPolar, PerimeterSpiral)
+                // always find the exact branch inside the tile.
+                let mut best_seed = [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)];
+                let mut best_seed_err = f64::INFINITY;
+                let mut seeds = Vec::with_capacity(25);
+                for j in 0..5 {
+                    let v = min_y + h * (j as f64 + 0.5) / 5.0;
+                    for i in 0..5 {
+                        let u = min_x + w * (i as f64 + 0.5) / 5.0;
+                        let f = self.eval([u, v]);
+                        let e = geom::dist(f, world_pt);
+                        if e.is_finite() {
+                            seeds.push(([u, v], e));
+                            if e < best_seed_err {
+                                best_seed_err = e;
+                                best_seed = [u, v];
+                            }
+                        }
+                    }
+                }
+                seeds.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                update_best(&mut best, best_seed);
+                for (seed, _) in seeds.into_iter().skip(1).take(4) {
+                    if best.map_or(false, |(_, e)| e < 1e-6) {
+                        break;
+                    }
+                    update_best(&mut best, seed);
+                }
+
+                let tol = (w.max(h) * 1e-3).max(1e-4);
+                best.and_then(|(pt, err)| if err < tol { Some(pt) } else { None })
+            }
+        }
+    }
+
+    /// Exact step-by-step inverse `world_pt -> (local_pt, inside_domain)`.
+    ///
+    /// Walks `ops` from outer to inner, applying O(1) analytical inverses (`invert_analytic`)
+    /// whenever available (`Affine`, `Mobius`, `LogPolar`, `LogPolarSquare`, `PerimeterSpiral`,
+    /// `RadialPerimeter`, `Polar`, `Bipolar`, `Swirl`, `Pinch`) and falling back to damped
+    /// Newton-Raphson ONLY for the remaining non-analytic suffix (`CoonsQuad`, `CurvedTri`, `Wave`).
+    pub fn invert_exact(
+        &self,
+        world_pt: [f64; 2],
+        domain_bounds: [f64; 4],
+    ) -> Option<([f64; 2], bool)> {
+        match self {
+            WarpChain::Affine(m) => {
+                WarpOp::Affine(*m).invert_analytic(world_pt)
+            }
+            WarpChain::Chain(ops) => {
+                let mut cur = world_pt;
+                let mut all_inside = true;
+                for (i, op) in ops.iter().enumerate() {
+                    if let Some((next, inside)) = op.invert_analytic(cur) {
+                        cur = next;
+                        all_inside &= inside;
+                    } else {
+                        let rem = WarpChain::Chain(ops[i..].to_vec());
+                        let local = rem.invert(cur, domain_bounds, None)?;
+                        return Some((local, all_inside));
+                    }
+                }
+                Some((cur, all_inside))
+            }
+        }
+    }
+}
+
+/// Intersect a ray `center + t * dir` (`t > 0`, unit `dir`) with a closed curve loop `edges`.
+/// Returns `(r_perim, v_perim)` where `r_perim = t` and `v_perim ∈ [0, 1)` is normalized arc-length.
+fn ray_intersect_curve_loop(
+    edges: &[CurveEdge],
+    cum_lengths: &[f64],
+    total_length: f64,
+    center: [f64; 2],
+    dir: [f64; 2],
+) -> Option<(f64, f64)> {
+    if edges.is_empty() || total_length < 1e-12 {
+        return None;
+    }
+    let mut best_t = f64::INFINITY;
+    let mut best_v = 0.0_f64;
+
+    for (i, edge) in edges.iter().enumerate() {
+        let seg_len = (cum_lengths[i + 1] - cum_lengths[i]).max(1e-12);
+        match *edge {
+            CurveEdge::Line { a, b } => {
+                let abx = b[0] - a[0];
+                let aby = b[1] - a[1];
+                let denom = dir[0] * aby - dir[1] * abx;
+                if denom.abs() < 1e-14 {
+                    continue;
+                }
+                let qx = a[0] - center[0];
+                let qy = a[1] - center[1];
+                let t = (qx * aby - qy * abx) / denom;
+                let s = (qx * dir[1] - qy * dir[0]) / denom;
+                if t > 1e-12 && s >= -1e-7 && s <= 1.0 + 1e-7 && t < best_t {
+                    best_t = t;
+                    let s_clamped = s.clamp(0.0, 1.0);
+                    best_v = ((cum_lengths[i] + s_clamped * seg_len) / total_length).rem_euclid(1.0);
+                }
+            }
+            CurveEdge::Arc { .. } | CurveEdge::Bezier { .. } => {
+                const SAMPLES: usize = 16;
+                let mut prev_s = 0.0;
+                let prev_p = edge.eval(0.0);
+                let mut prev_cross =
+                    dir[0] * (prev_p[1] - center[1]) - dir[1] * (prev_p[0] - center[0]);
+                for k in 1..=SAMPLES {
+                    let cur_s = k as f64 / SAMPLES as f64;
+                    let cur_p = edge.eval(cur_s);
+                    let cur_cross =
+                        dir[0] * (cur_p[1] - center[1]) - dir[1] * (cur_p[0] - center[0]);
+                    if prev_cross == 0.0
+                        || cur_cross == 0.0
+                        || (prev_cross < 0.0) != (cur_cross < 0.0)
+                    {
+                        let mut lo = prev_s;
+                        let mut hi = cur_s;
+                        let mut c_lo = prev_cross;
+                        for _ in 0..32 {
+                            let mid = 0.5 * (lo + hi);
+                            let mp = edge.eval(mid);
+                            let c_mid =
+                                dir[0] * (mp[1] - center[1]) - dir[1] * (mp[0] - center[0]);
+                            if (c_lo < 0.0) == (c_mid < 0.0) {
+                                lo = mid;
+                                c_lo = c_mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let s_hit = 0.5 * (lo + hi);
+                        let p_hit = edge.eval(s_hit);
+                        let dot = dir[0] * (p_hit[0] - center[0]) + dir[1] * (p_hit[1] - center[1]);
+                        if dot > 1e-12 && dot < best_t {
+                            best_t = dot;
+                            best_v = ((cum_lengths[i] + s_hit * seg_len) / total_length).rem_euclid(1.0);
+                        }
+                    }
+                    prev_s = cur_s;
+                    prev_cross = cur_cross;
+                }
+            }
+        }
+    }
+
+    if best_t.is_finite() {
+        Some((best_t, best_v))
+    } else {
+        None
+    }
+}
+
+// ── Watertight boundary-fixing polygon <-> unit-disk conjugation ──────────────
+
+/// Detect whether `poly` is an axis-aligned rectangle; returns `(min_x, min_y, max_x, max_y)`.
+fn axis_aligned_rect_bounds(poly: &[[f64; 2]]) -> Option<[f64; 4]> {
+    if poly.len() != 4 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in poly {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if max_x - min_x < 1e-9 || max_y - min_y < 1e-9 {
+        return None;
+    }
+    // Every vertex must sit at one of the 4 bounding box corners.
+    for &[x, y] in poly {
+        let on_x = (x - min_x).abs() < 1e-7 || (x - max_x).abs() < 1e-7;
+        let on_y = (y - min_y).abs() < 1e-7 || (y - max_y).abs() < 1e-7;
+        if !(on_x && on_y) {
+            return None;
+        }
+    }
+    Some([min_x, min_y, max_x, max_y])
+}
+
+/// Fong's exact `C^∞` elliptical grid mapping `[-1, 1]^2 -> closed unit disk D`.
+#[inline]
+fn fong_square_to_disk(x: f64, y: f64) -> [f64; 2] {
+    [
+        x * (1.0 - 0.5 * y * y).max(0.0).sqrt(),
+        y * (1.0 - 0.5 * x * x).max(0.0).sqrt(),
+    ]
+}
+
+/// Exact analytical inverse of Fong's elliptical grid mapping `D -> [-1, 1]^2`.
+#[inline]
+fn fong_disk_to_square(u: f64, v: f64) -> [f64; 2] {
+    let u2 = u * u;
+    let v2 = v * v;
+    let k = 2.0 * std::f64::consts::SQRT_2;
+    let a = 2.0 + u2 - v2;
+    let b = 2.0 - u2 + v2;
+    let x = 0.5 * ((a + k * u).max(0.0).sqrt() - (a - k * u).max(0.0).sqrt());
+    let y = 0.5 * ((b + k * v).max(0.0).sqrt() - (b - k * v).max(0.0).sqrt());
+    [x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)]
+}
+
+/// Exact distance from interior `origin` along unit ray `dir` to the boundary of polygon `poly`.
+fn ray_boundary_dist(poly: &[[f64; 2]], origin: [f64; 2], dir: [f64; 2]) -> Option<f64> {
+    let n = poly.len();
+    if n < 3 {
+        return None;
+    }
+    let mut best_t = f64::INFINITY;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let e = [b[0] - a[0], b[1] - a[1]];
+        let denom = dir[0] * e[1] - dir[1] * e[0];
+        if denom.abs() < 1e-14 {
+            continue;
+        }
+        let oa = [a[0] - origin[0], a[1] - origin[1]];
+        let t = (oa[0] * e[1] - oa[1] * e[0]) / denom;
+        let s = (oa[0] * dir[1] - oa[1] * dir[0]) / denom;
+        if t > 1e-12 && s >= -1e-9 && s <= 1.0 + 1e-9 && t < best_t {
+            best_t = t;
+        }
+    }
+    if best_t.is_finite() {
+        Some(best_t)
+    } else {
+        None
+    }
+}
+
+/// Apply any disk homeomorphism `f_disk: D -> D` (fixing `∂D`) inside `boundary` via
+/// conjugation `Φ^{-1} ∘ f_disk ∘ Φ`, guaranteeing `W(p) = p` identically on `∂boundary`!
+///
+/// Uses `C^∞` Fong elliptical mapping when `boundary` is an axis-aligned rectangle with
+/// centered `origin`, and exact star-shaped ray-boundary conjugation for triangles,
+/// pentagons, arbitrary N-gons, or off-center origins.
+fn eval_boundary_fixing_disk_warp<F>(
+    boundary: &[[f64; 2]],
+    origin: [f64; 2],
+    p: [f64; 2],
+    f_disk: F,
+) -> [f64; 2]
+where
+    F: Fn([f64; 2]) -> [f64; 2],
+{
+    const DEFAULT_UNIT_SQUARE: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let poly: &[[f64; 2]] = if boundary.len() >= 3 { boundary } else { &DEFAULT_UNIT_SQUARE };
+
+    // Fast C^∞ path for centered rectangles/squares (e.g. unit square [0,1]^2):
+    if let Some([min_x, min_y, max_x, max_y]) = axis_aligned_rect_bounds(poly) {
+        let cx = 0.5 * (min_x + max_x);
+        let cy = 0.5 * (min_y + max_y);
+        let hx = 0.5 * (max_x - min_x);
+        let hy = 0.5 * (max_y - min_y);
+        if (origin[0] - cx).abs() < 1e-5 * hx && (origin[1] - cy).abs() < 1e-5 * hy {
+            let x = (p[0] - cx) / hx;
+            let y = (p[1] - cy) / hy;
+            if x.abs() >= 1.0 - 1e-11 || y.abs() >= 1.0 - 1e-11 {
+                return p;
+            }
+            let q = fong_square_to_disk(x, y);
+            let q2 = f_disk(q);
+            let [x2, y2] = fong_disk_to_square(q2[0], q2[1]);
+            return [cx + x2 * hx, cy + y2 * hy];
+        }
+    }
+
+    // General polygon / off-center path: exact ray-boundary bijection Φ: T <-> D
+    let dx = p[0] - origin[0];
+    let dy = p[1] - origin[1];
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 1e-12 {
+        return p;
+    }
+    let dir = [dx / dist, dy / dist];
+    let Some(r_bound) = ray_boundary_dist(poly, origin, dir) else {
+        return p;
+    };
+    let r_norm = dist / r_bound;
+    if r_norm >= 1.0 - 1e-11 {
+        return p;
+    }
+    let q = [r_norm * dir[0], r_norm * dir[1]];
+    let q2 = f_disk(q);
+    let r2 = (q2[0] * q2[0] + q2[1] * q2[1]).sqrt();
+    if r2 < 1e-12 {
+        return origin;
+    }
+    let dir2 = [q2[0] / r2, q2[1] / r2];
+    let Some(r_bound2) = ray_boundary_dist(poly, origin, dir2) else {
+        return p;
+    };
+    let out_r = r2.min(1.0) * r_bound2;
+    [origin[0] + out_r * dir2[0], origin[1] + out_r * dir2[1]]
 }
 
 /// Build an intrinsic canonical curved-boundary warp for a tile whose canonical polygon
@@ -874,6 +1915,11 @@ pub fn build_canonical_curve_warp(
             e1: edges[1].clone(),
             e2: edges[2].clone(),
         }),
+        n if n >= 5 => Some(WarpOp::CurvedNgon {
+            canonical: canonical.to_vec(),
+            center: geom::interior_point(canonical),
+            edges: edges.to_vec(),
+        }),
         _ => None,
     }
 }
@@ -883,6 +1929,386 @@ pub fn build_canonical_curve_warp(
 pub struct WarpedTessVertex {
     pub world_pos: [f32; 2],
     pub local_uv: [f32; 2],
+    /// Unit outward world-space normal on tile boundary vertices (`[0, 0]` for interior vertices),
+    /// enabling exact GPU sub-pixel dilation to eliminate hairline cracks across curved cuts/T-junctions.
+    pub outward_dir: [f32; 2],
+}
+
+/// Compute adaptive power-of-2 subdivision count `1..=max_subdiv` for a single edge `a -> b`
+/// purely from `warp.eval` along that edge (target `<= 0.15 px` sagitta error).
+///
+/// Because this depends ONLY on the edge curve in world space and is symmetric under `a <-> b`,
+/// two adjacent tiles sharing an edge at the same depth ALWAYS pick the exact same subdivision
+/// count and identical boundary vertices — eliminating curved-edge cracks completely!
+pub fn edge_adaptive_subdiv(
+    a: [f64; 2],
+    b: [f64; 2],
+    warp: &WarpChain,
+    px_per_world: f64,
+    max_subdiv: u32,
+) -> u32 {
+    if max_subdiv <= 1 {
+        return 1;
+    }
+    let fa = warp.eval(a);
+    let fb = warp.eval(b);
+    let fm = warp.eval(geom::lerp(a, b, 0.5));
+    let fq1 = warp.eval(geom::lerp(a, b, 0.25));
+    let fq3 = warp.eval(geom::lerp(a, b, 0.75));
+    let mut max_err = 0.0_f64;
+    let e0 = geom::dist(fm, geom::lerp(fa, fb, 0.5));
+    if e0.is_finite() {
+        max_err = max_err.max(e0);
+    }
+    let e1 = geom::dist(fq1, geom::lerp(fa, fm, 0.5));
+    let e3 = geom::dist(fq3, geom::lerp(fm, fb, 0.5));
+    if e1.is_finite() {
+        max_err = max_err.max(e1 * 2.5);
+    }
+    if e3.is_finite() {
+        max_err = max_err.max(e3 * 2.5);
+    }
+    let err_px = max_err * px_per_world.max(1.0);
+    let target_err = 0.15;
+    if err_px <= target_err {
+        return 1;
+    }
+    let needed = (err_px / target_err).sqrt().ceil() as u32;
+    let mut pow2 = 1u32;
+    while pow2 < needed && pow2 < max_subdiv {
+        pow2 <<= 1;
+    }
+    pow2.clamp(1, max_subdiv)
+}
+
+/// Adaptive crack-free tessellation of a warped polygon:
+///
+/// - Each boundary edge `k` is subdivided purely by its own world-space curvature error
+///   (`edge_adaptive_subdiv`), so two neighbors sharing edge `k` emit identical boundary
+///   vertices even when one has a strong interior warp (`Swirl`/`Pinch`/`Wave`) and the
+///   other does not!
+/// - Interior resolution is chosen independently to resolve interior warps smoothly and
+///   stitched seamlessly to the boundary edges with zero T-junctions.
+pub fn tessellate_warped_polygon_adaptive(
+    canonical: &[[f64; 2]],
+    warp: &WarpChain,
+    px_per_world: f64,
+    max_subdiv: u32,
+    out_verts: &mut Vec<WarpedTessVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let n = canonical.len();
+    if n < 3 {
+        return;
+    }
+    let edge_cap = max_subdiv.clamp(1, 32);
+    let mut edge_subs = Vec::with_capacity(n);
+    let mut max_edge_sub = 1u32;
+    for i in 0..n {
+        let s = edge_adaptive_subdiv(
+            canonical[i],
+            canonical[(i + 1) % n],
+            warp,
+            px_per_world,
+            edge_cap,
+        );
+        max_edge_sub = max_edge_sub.max(s);
+        edge_subs.push(s as usize);
+    }
+
+    // Measure interior curvature (cross diagonals & interior mid-samples) to catch boundary-fixing
+    // interior warps like Swirl/Pinch/Wave whose boundary edges are straight!
+    let mut int_err = 0.0_f64;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for &[x, y] in canonical {
+        cx += x;
+        cy += y;
+    }
+    let center = [cx / n as f64, cy / n as f64];
+    let fc = warp.eval(center);
+    for i in 0..n {
+        let a = canonical[i];
+        let fa = warp.eval(a);
+        let fm = warp.eval(geom::lerp(center, a, 0.5));
+        let e = geom::dist(fm, geom::lerp(fc, fa, 0.5));
+        if e.is_finite() {
+            int_err = int_err.max(e);
+        }
+        let mid_e = geom::lerp(a, canonical[(i + 1) % n], 0.5);
+        let fme = warp.eval(mid_e);
+        let fmi = warp.eval(geom::lerp(center, mid_e, 0.5));
+        let e2 = geom::dist(fmi, geom::lerp(fc, fme, 0.5));
+        if e2.is_finite() {
+            int_err = int_err.max(e2);
+        }
+    }
+    let int_err_px = int_err * px_per_world.max(1.0);
+    let int_needed = if int_err_px <= 0.25 {
+        1u32
+    } else {
+        ((int_err_px / 0.25).sqrt().ceil() as u32).clamp(2, max_subdiv.min(24))
+    };
+
+    let v_start = out_verts.len();
+    let i_start = out_indices.len();
+
+    // Fast path: all edges have the same subdiv and match interior -> regular grid/barycentric!
+    if edge_subs.iter().all(|&e| e == max_edge_sub as usize) && int_needed <= max_edge_sub {
+        tessellate_warped_polygon(canonical, warp, max_edge_sub, out_verts, out_indices);
+        return;
+    }
+
+    if n == 4 {
+        let s = int_needed.max(max_edge_sub).clamp(2, max_subdiv.min(24)) as usize;
+        tessellate_quad_edge_matched(canonical, warp, &edge_subs, s, out_verts, out_indices);
+    } else {
+        // For triangles and N-gons: sample exact per-edge boundary points and zipper cleanly
+        // to an interior fan/rings so shared edges always have bit-identical vertices!
+        let rings = int_needed.max(1).min(12) as usize;
+        tessellate_ngon_edge_matched(canonical, warp, &edge_subs, rings, out_verts, out_indices);
+    }
+    compute_mesh_boundary_normals(out_verts, v_start, &out_indices[i_start..]);
+}
+
+/// Populate `outward_dir` for every boundary vertex of a newly tessellated mesh slice
+/// (`out_verts[v_start..]`, `indices` referencing absolute vertex indices).
+fn compute_mesh_boundary_normals(verts: &mut [WarpedTessVertex], v_start: usize, indices: &[u32]) {
+    let v_count = verts.len().saturating_sub(v_start);
+    if v_count < 3 || indices.len() < 3 {
+        return;
+    }
+    let mut area2 = 0.0_f32;
+    let mut edge_set = std::collections::HashSet::with_capacity(indices.len());
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0], tri[1], tri[2]);
+        let pa = verts[a as usize].world_pos;
+        let pb = verts[b as usize].world_pos;
+        let pc = verts[c as usize].world_pos;
+        area2 += (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+        edge_set.insert((a, b));
+        edge_set.insert((b, c));
+        edge_set.insert((c, a));
+    }
+    let s = if area2 >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    for &(a, b) in &edge_set {
+        if edge_set.contains(&(b, a)) {
+            continue;
+        }
+        let pa = verts[a as usize].world_pos;
+        let pb = verts[b as usize].world_pos;
+        let dx = pb[0] - pa[0];
+        let dy = pb[1] - pa[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-10 {
+            continue;
+        }
+        let nx = (dy * s) / len;
+        let ny = (-dx * s) / len;
+        verts[a as usize].outward_dir[0] += nx;
+        verts[a as usize].outward_dir[1] += ny;
+        verts[b as usize].outward_dir[0] += nx;
+        verts[b as usize].outward_dir[1] += ny;
+    }
+    for v in &mut verts[v_start..] {
+        let len = (v.outward_dir[0] * v.outward_dir[0] + v.outward_dir[1] * v.outward_dir[1]).sqrt();
+        if len > 1e-6 {
+            v.outward_dir[0] /= len;
+            v.outward_dir[1] /= len;
+        }
+    }
+}
+
+/// Zipper an outer boundary chain `outer[0..=ne]` (parameterized `0..=1`) with an inner chain
+/// `inner[0..=ni-1]` (parameterized at `inner_ts`, subset of `(0, 1)`), producing CCW triangles
+/// connecting `outer` (bottom/outer) to `inner` (top/inner).
+fn zipper_border_strip(
+    outer: &[u32],
+    inner: &[u32],
+    inner_ts: &[f64],
+    out_indices: &mut Vec<u32>,
+) {
+    debug_assert!(outer.len() >= 2 && !inner.is_empty() && inner.len() == inner_ts.len());
+    let ne = outer.len() - 1;
+    let ni = inner.len();
+    let mut oi = 0usize;
+    let mut ii = 0usize;
+    while oi < ne || ii + 1 < ni {
+        if ii + 1 >= ni {
+            // Advance outer
+            out_indices.extend_from_slice(&[outer[oi], outer[oi + 1], inner[ii]]);
+            oi += 1;
+        } else if oi >= ne {
+            // Advance inner
+            out_indices.extend_from_slice(&[outer[oi], inner[ii + 1], inner[ii]]);
+            ii += 1;
+        } else {
+            let t_o_next = (oi + 1) as f64 / ne as f64;
+            let t_i_next = inner_ts[ii + 1];
+            if t_o_next <= t_i_next {
+                out_indices.extend_from_slice(&[outer[oi], outer[oi + 1], inner[ii]]);
+                oi += 1;
+            } else {
+                out_indices.extend_from_slice(&[outer[oi], inner[ii + 1], inner[ii]]);
+                ii += 1;
+            }
+        }
+    }
+}
+
+/// Tessellate a quad with exact per-edge boundary subdivisions `edge_subs[0..4]` and
+/// an inner `(s-1) × (s-1)` grid (`s >= 2`), stitched via 4 zero-T-junction zipper bands.
+fn tessellate_quad_edge_matched(
+    canonical: &[[f64; 2]],
+    warp: &WarpChain,
+    edge_subs: &[usize],
+    s: usize,
+    out_verts: &mut Vec<WarpedTessVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let p00 = canonical[0];
+    let p10 = canonical[1];
+    let p11 = canonical[2];
+    let p01 = canonical[3];
+
+    let push_pt = |local: [f64; 2], verts: &mut Vec<WarpedTessVertex>| -> u32 {
+        let id = verts.len() as u32;
+        let w = warp.eval(local);
+        verts.push(WarpedTessVertex {
+            world_pos: [w[0] as f32, w[1] as f32],
+            local_uv: [local[0] as f32, local[1] as f32],
+            outward_dir: [0.0, 0.0],
+        });
+        id
+    };
+
+    // 4 shared corner vertices
+    let c0 = push_pt(p00, out_verts);
+    let c1 = push_pt(p10, out_verts);
+    let c2 = push_pt(p11, out_verts);
+    let c3 = push_pt(p01, out_verts);
+    let corners = [c0, c1, c2, c3];
+
+    // 4 boundary chains using exact per-edge subdivision counts
+    let mut chains: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for e in 0..4 {
+        let a = canonical[e];
+        let b = canonical[(e + 1) % 4];
+        let ne = edge_subs[e].max(1);
+        let mut ch = Vec::with_capacity(ne + 1);
+        ch.push(corners[e]);
+        for k in 1..ne {
+            let t = k as f64 / ne as f64;
+            ch.push(push_pt(geom::lerp(a, b, t), out_verts));
+        }
+        ch.push(corners[(e + 1) % 4]);
+        chains[e] = ch;
+    }
+
+    // Inner (s-1) × (s-1) grid at i = 1..s, j = 1..s
+    let inner_n = s - 1;
+    let inner_base = out_verts.len() as u32;
+    for j in 1..s {
+        let v = j as f64 / s as f64;
+        let v1 = 1.0 - v;
+        for i in 1..s {
+            let u = i as f64 / s as f64;
+            let u1 = 1.0 - u;
+            let local = [
+                u1 * v1 * p00[0] + u * v1 * p10[0] + u * v * p11[0] + u1 * v * p01[0],
+                u1 * v1 * p00[1] + u * v1 * p10[1] + u * v * p11[1] + u1 * v * p01[1],
+            ];
+            push_pt(local, out_verts);
+        }
+    }
+    let inner_id = |i0: usize, j0: usize| -> u32 { inner_base + (j0 * inner_n + i0) as u32 };
+
+    // Triangulate interior quads
+    for j0 in 0..inner_n.saturating_sub(1) {
+        for i0 in 0..inner_n.saturating_sub(1) {
+            let a = inner_id(i0, j0);
+            let b = inner_id(i0 + 1, j0);
+            let c = inner_id(i0 + 1, j0 + 1);
+            let d = inner_id(i0, j0 + 1);
+            out_indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+
+    let ts: Vec<f64> = (1..s).map(|k| k as f64 / s as f64).collect();
+    let bottom_inner: Vec<u32> = (0..inner_n).map(|i0| inner_id(i0, 0)).collect();
+    let right_inner: Vec<u32> = (0..inner_n).map(|j0| inner_id(inner_n - 1, j0)).collect();
+    let top_inner: Vec<u32> = (0..inner_n).rev().map(|i0| inner_id(i0, inner_n - 1)).collect();
+    let left_inner: Vec<u32> = (0..inner_n).rev().map(|j0| inner_id(0, j0)).collect();
+
+    zipper_border_strip(&chains[0], &bottom_inner, &ts, out_indices);
+    zipper_border_strip(&chains[1], &right_inner, &ts, out_indices);
+    zipper_border_strip(&chains[2], &top_inner, &ts, out_indices);
+    zipper_border_strip(&chains[3], &left_inner, &ts, out_indices);
+}
+
+/// Tessellate a triangle or N-gon with exact per-edge boundary subdivisions `edge_subs`
+/// and `rings` concentric interior rings toward `interior_point(canonical)`.
+fn tessellate_ngon_edge_matched(
+    canonical: &[[f64; 2]],
+    warp: &WarpChain,
+    edge_subs: &[usize],
+    rings: usize,
+    out_verts: &mut Vec<WarpedTessVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let n = canonical.len();
+    let center = geom::interior_point(canonical);
+    let push_pt = |local: [f64; 2], verts: &mut Vec<WarpedTessVertex>| -> u32 {
+        let id = verts.len() as u32;
+        let w = warp.eval(local);
+        verts.push(WarpedTessVertex {
+            world_pos: [w[0] as f32, w[1] as f32],
+            local_uv: [local[0] as f32, local[1] as f32],
+            outward_dir: [0.0, 0.0],
+        });
+        id
+    };
+
+    // Build exact outer boundary loop in CCW order
+    let mut outer_pts = Vec::new();
+    for i in 0..n {
+        let a = canonical[i];
+        let b = canonical[(i + 1) % n];
+        let ne = edge_subs[i].max(1);
+        for k in 0..ne {
+            let t = k as f64 / ne as f64;
+            outer_pts.push(geom::lerp(a, b, t));
+        }
+    }
+    let m = outer_pts.len();
+    let c_id = push_pt(center, out_verts);
+
+    let r_count = rings.max(1);
+    let mut ring_ids: Vec<Vec<u32>> = Vec::with_capacity(r_count);
+    for r in 1..=r_count {
+        let frac = r as f64 / r_count as f64;
+        let mut ids = Vec::with_capacity(m);
+        for &bp in &outer_pts {
+            let pt = if r == r_count { bp } else { geom::lerp(center, bp, frac) };
+            ids.push(push_pt(pt, out_verts));
+        }
+        ring_ids.push(ids);
+    }
+
+    // Center fan to innermost ring
+    let first = &ring_ids[0];
+    for k in 0..m {
+        out_indices.extend_from_slice(&[c_id, first[k], first[(k + 1) % m]]);
+    }
+    // Quads between successive rings
+    for r in 0..r_count - 1 {
+        let r0 = &ring_ids[r];
+        let r1 = &ring_ids[r + 1];
+        for k in 0..m {
+            let k1 = (k + 1) % m;
+            out_indices.extend_from_slice(&[r0[k], r1[k], r1[k1], r0[k], r1[k1], r0[k1]]);
+        }
+    }
 }
 
 /// Choose an adaptive grid/edge subdivision count `1..=max_subdiv` based on
@@ -976,6 +2402,8 @@ pub fn tessellate_warped_polygon(
     }
     let s = subdiv.max(1) as usize;
     let base_v = out_verts.len() as u32;
+    let v_start = out_verts.len();
+    let i_start = out_indices.len();
 
     if n == 4 {
         // Bilinear grid over quad (v0=BL, v1=BR, v2=TR, v3=TL)
@@ -999,6 +2427,7 @@ pub fn tessellate_warped_polygon(
                 out_verts.push(WarpedTessVertex {
                     world_pos: [w[0] as f32, w[1] as f32],
                     local_uv: [local[0] as f32, local[1] as f32],
+                    outward_dir: [0.0, 0.0],
                 });
             }
         }
@@ -1029,6 +2458,7 @@ pub fn tessellate_warped_polygon(
             );
         }
     }
+    compute_mesh_boundary_normals(out_verts, v_start, &out_indices[i_start..]);
 }
 
 /// Tessellate a single canonical triangle `(p0, p1, p2)` with barycentric order `s`.
@@ -1059,6 +2489,7 @@ fn tessellate_warped_triangle(
             out_verts.push(WarpedTessVertex {
                 world_pos: [wp[0] as f32, wp[1] as f32],
                 local_uv: [local[0] as f32, local[1] as f32],
+                outward_dir: [0.0, 0.0],
             });
             cur += 1;
         }
@@ -1193,5 +2624,172 @@ mod tests {
             assert!(geom::dist(tri.eval([1.0 - t, t]), e1.eval(t)) < 1e-9);
             assert!(geom::dist(tri.eval([0.0, 1.0 - t]), e2.eval(t)) < 1e-9);
         }
+    }
+
+    #[test]
+    fn interior_warps_fix_entire_tile_boundary_watertight() {
+        let sq = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let tri = vec![[0.0, 0.0], [1.0, 0.0], [0.35, 0.9]];
+        let ops = [
+            WarpOp::Swirl { strength: 2.8, falloff: 0.55, origin: [0.5, 0.5], boundary: sq.clone() },
+            WarpOp::Pinch { strength: 1.4, origin: [0.5, 0.5], boundary: sq.clone() },
+            WarpOp::Wave { strength: 1.8, freq: 2.0, phase: 0.4, origin: [0.5, 0.5], boundary: sq.clone() },
+            WarpOp::Swirl { strength: -2.2, falloff: 0.4, origin: [0.45, 0.3], boundary: tri.clone() },
+        ];
+        for (idx, op) in ops.iter().enumerate() {
+            let poly = if idx < 3 { &sq } else { &tri };
+            for e in 0..poly.len() {
+                let a = poly[e];
+                let b = poly[(e + 1) % poly.len()];
+                for k in 0..=20 {
+                    let p = geom::lerp(a, b, k as f64 / 20.0);
+                    let q = op.eval(p);
+                    assert!(
+                        geom::dist(p, q) < 1e-10,
+                        "op #{idx} perturbed boundary point {p:?} -> {q:?}"
+                    );
+                }
+            }
+        }
+        // Verify interior actually moves on swirl!
+        let moved = ops[0].eval([0.65, 0.5]);
+        assert!(geom::dist(moved, [0.65, 0.5]) > 0.05, "swirl interior should rotate");
+    }
+
+    #[test]
+    fn perimeter_spiral_keeps_outer_square_and_matches_peel_seam() {
+        let sq_edges = vec![
+            CurveEdge::Line { a: [0.0, 0.0], b: [1.0, 0.0] },
+            CurveEdge::Line { a: [1.0, 0.0], b: [1.0, 1.0] },
+            CurveEdge::Line { a: [1.0, 1.0], b: [0.0, 1.0] },
+            CurveEdge::Line { a: [0.0, 1.0], b: [0.0, 0.0] },
+        ];
+        let sp = WarpOp::perimeter_spiral(sq_edges, [0.5, 0.5], 0.5, 1.2, 0.6, 0.0);
+        // At u = 0, every point lies strictly on the unit square perimeter!
+        for k in 0..=40 {
+            let v = k as f64 / 40.0;
+            let p = sp.eval([0.0, v]);
+            let on_edge = p[0].abs() < 1e-9
+                || (p[0] - 1.0).abs() < 1e-9
+                || p[1].abs() < 1e-9
+                || (p[1] - 1.0).abs() < 1e-9;
+            assert!(on_edge, "u=0 point {p:?} must lie on exact outer square boundary");
+        }
+        // Seam between band 0 (u=1) and rightward peeled band 1 (u' = 0 + 1 = 1) matches identically!
+        let band0 = WarpChain::from_op(sp.clone());
+        let band1 = band0.compose_affine(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        for k in 0..=20 {
+            let v = k as f64 / 20.0;
+            assert!(geom::dist(band0.eval([1.0, v]), band1.eval([0.0, v])) < 1e-12);
+        }
+        // Deep rightward peeled core approaches exact center (0.5, 0.5)
+        let deep = sp.eval([12.0, 0.3]);
+        assert!(geom::dist(deep, [0.5, 0.5]) < 1e-5);
+    }
+
+    #[test]
+    fn log_polar_square_boundary_curve_maps_exact_onto_unit_square() {
+        let r_max = 0.5 * std::f64::consts::SQRT_2;
+        let op = WarpOp::LogPolar {
+            turns: 0.75,
+            growth: -1.4,
+            strip_angle: std::f64::consts::TAU,
+            radial_offset: r_max.ln(),
+            angle_offset: 0.0,
+            origin: [0.5, 0.5],
+        };
+        let clip = ClipShape::Polygon(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let (curve, max_u) = op.boundary_uv_curve_continuous(&clip, 200).expect("boundary curve");
+        assert!(curve.len() >= 200);
+        assert!(max_u > 0.2);
+        for &uv in &curve {
+            let p = op.eval(uv);
+            let on_sq = p[0].abs() < 1e-6
+                || (p[0] - 1.0).abs() < 1e-6
+                || p[1].abs() < 1e-6
+                || (p[1] - 1.0).abs() < 1e-6;
+            assert!(on_sq, "uv {uv:?} -> world {p:?} must lie on exact [0,1]^2 boundary!");
+        }
+    }
+
+    #[test]
+    fn adaptive_tessellation_produces_matching_shared_curved_edge_vertices() {
+        let sq = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        // Shared curved cut between left [0..0.5] and right [0.5..1]
+        let shared_arc = CurveEdge::Arc { a: [0.5, 0.0], b: [0.5, 1.0], bulge: 0.25 };
+        let left_coons = WarpOp::CoonsQuad {
+            bottom: CurveEdge::Line { a: [0.0, 0.0], b: [0.5, 0.0] },
+            right: shared_arc.clone(),
+            top: CurveEdge::Line { a: [0.0, 1.0], b: [0.5, 1.0] },
+            left: CurveEdge::Line { a: [0.0, 0.0], b: [0.0, 1.0] },
+        };
+        let right_coons = WarpOp::CoonsQuad {
+            bottom: CurveEdge::Line { a: [0.5, 0.0], b: [1.0, 0.0] },
+            right: CurveEdge::Line { a: [1.0, 0.0], b: [1.0, 1.0] },
+            top: CurveEdge::Line { a: [0.5, 1.0], b: [1.0, 1.0] },
+            left: shared_arc.clone(),
+        };
+        // Right tile also has a strong boundary-fixing swirl!
+        let swirl = WarpOp::Swirl {
+            strength: 2.5,
+            falloff: 0.5,
+            origin: [0.5, 0.5],
+            boundary: sq.clone(),
+        };
+        let left_warp = WarpChain::from_op(left_coons);
+        let right_warp = WarpChain::from_op(right_coons).compose_op(&swirl);
+
+        let (mut lv, mut li) = (Vec::new(), Vec::new());
+        let (mut rv, mut ri) = (Vec::new(), Vec::new());
+        tessellate_warped_polygon_adaptive(&sq, &left_warp, 800.0, 32, &mut lv, &mut li);
+        tessellate_warped_polygon_adaptive(&sq, &right_warp, 800.0, 32, &mut rv, &mut ri);
+
+        // Extract boundary vertices along right edge of left tile (u == 1) and left edge of right tile (u == 0)
+        let mut left_shared: Vec<[f32; 2]> = lv
+            .iter()
+            .filter(|v| (v.local_uv[0] - 1.0).abs() < 1e-5)
+            .map(|v| v.world_pos)
+            .collect();
+        let mut right_shared: Vec<[f32; 2]> = rv
+            .iter()
+            .filter(|v| v.local_uv[0].abs() < 1e-5)
+            .map(|v| v.world_pos)
+            .collect();
+        left_shared.sort_by(|a, b| a[1].partial_cmp(&b[1]).unwrap());
+        right_shared.sort_by(|a, b| a[1].partial_cmp(&b[1]).unwrap());
+        assert_eq!(left_shared.len(), right_shared.len(), "shared edge must have identical vertex counts");
+        assert!(left_shared.len() >= 5, "curved edge must be smoothly subdivided");
+        for (a, b) in left_shared.iter().zip(right_shared.iter()) {
+            let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+            assert!(d < 1e-5, "shared curved edge mismatch: {a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn warp_chain_invert_roundtrips_swirl_and_log_polar() {
+        let sq = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let swirl = WarpChain::from_op(WarpOp::Swirl {
+            strength: 1.5,
+            falloff: 0.5,
+            origin: [0.5, 0.5],
+            boundary: sq,
+        });
+        let pt = [0.62, 0.37];
+        let wp = swirl.eval(pt);
+        let inv = swirl.invert(wp, [0.0, 0.0, 1.0, 1.0], None).expect("invert swirl");
+        assert!(geom::dist(inv, pt) < 1e-5, "expected {pt:?}, got {inv:?}");
+
+        let lp = WarpChain::from_op(WarpOp::LogPolar {
+            turns: 1.0,
+            growth: 2.0,
+            strip_angle: std::f64::consts::TAU,
+            radial_offset: -2.0,
+            angle_offset: 0.0,
+            origin: [0.0, 0.0],
+        });
+        let pt2 = [0.7, 0.3];
+        let wp2 = lp.eval(pt2);
+        let inv2 = lp.invert(wp2, [0.0, 0.0, 1.0, 1.0], None).expect("invert log_polar");
+        assert!(geom::dist(lp.eval(inv2), wp2) < 1e-5);
     }
 }

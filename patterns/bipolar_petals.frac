@@ -13,10 +13,10 @@ partition sq.petal_split {
     edge top = lerp(v2, v3, 0.5)
     edge left = lerp(v3, v0, 0.5)
     interior mid = (0.5, 0.5)
-    cut bot -- mid arc 0.30
-    cut mid -- top arc -0.30
-    cut left -- mid arc -0.30
-    cut mid -- right arc 0.30
+    cut bot -- mid arc 0.16
+    cut mid -- top arc -0.16
+    cut left -- mid arc -0.16
+    cut mid -- right arc 0.16
     child 0 = c0 : sq
     child 1 = c1 : sq
     child 2 = c2 : sq
@@ -59,11 +59,11 @@ scheme BipolarPalette {
 
 pattern {
     root sq
-    warp bipolar(focus = 1.0, scale_u = spread, scale_v = 3.14159265, twist = twist)
+    warp bipolar(focus = 1.0, scale_u = spread, scale_v = 2.65, twist = twist)
 
     params {
         spread: float(1.0..4.0) = 2.4
-        twist: float(-1.57..1.57) = 0.45
+        twist: float(-1.2..1.2) = 0.35
     }
 
     use BipolarPalette as pal

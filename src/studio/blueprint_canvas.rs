@@ -10,8 +10,10 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use frac_lang::api::{
-    evaluate_shaded_preview, preview_partition, trace_child_path_slots, triangulate_polygon,
-    CompiledProgram, File, SlotVal,
+    compute_blueprint_warp_context, eval_root_warp_op, evaluate_shaded_preview,
+    evaluate_shaded_preview_warped, preview_partition, tessellate_warped_polygon,
+    trace_child_path_slots, triangulate_polygon, CompiledProgram, CurveEdge, File, SlotVal,
+    WarpChain,
 };
 use frac_lang::ast::{Cut, PartitionVertex, Point, Spanned, VertexKind, VertexRef};
 use frac_lang::normalizer::geom;
@@ -36,7 +38,7 @@ use super::geom_editor::{
     create_tile_from_face, default_name_for_sides, dist_to_boundary_px, draw_grid,
     draw_orientation_glyph_styled, draw_polygon, duplicate_partition, ensure_rule_for_tile,
     face_fill_color,
-    finalize_draft_tile_polygon, find_boundary_edge_idx, find_nearest_cut, find_nearest_guide,
+    finalize_draft_tile_polygon, find_boundary_edge_idx, find_nearest_guide,
     find_nearest_named_vertex, find_nearest_vertex, find_partition, find_partition_mut,
     find_tile_mut, has_rule_for_tile, insert_tile_vertex_after, insert_tile_vertex_on_nearest_edge,
     next_unique_tile_name, next_vertex_name, normalize_tile_to_unit_box, point_in_poly_2d,
@@ -107,6 +109,38 @@ pub fn ui_blueprint_canvas(
         studio.geom.canonical_frame,
     );
     let preview = preview_partition(part_decl, parent_poly, &tile_list);
+
+    // Compute exact composed WarpChain for the focused tile/partition and its children.
+    let bp_warp_ctx = program.map(|prog| {
+        let stack_ids: Vec<u32> = studio.geom.focus_stack.iter().map(|f| f.child_idx).collect();
+        compute_blueprint_warp_context(prog, uniform_values, &sel_key.0, &sel_key.1, &stack_ids)
+    });
+    let has_any_warp = bp_warp_ctx.as_ref().map_or(false, |c| c.has_any_warp)
+        || !part_decl.peels.is_empty()
+        || part_decl.cuts.iter().any(|c| c.node.curve != frac_lang::ast::EdgeCurve::Line);
+    let warped_active = has_any_warp && studio.geom.show_warped && !studio.geom.canonical_frame;
+    if warped_active != studio.geom.last_warped_active {
+        studio.geom.last_warped_active = warped_active;
+        studio.geom.camera.pending_fit = Some(FitRequest::Focus);
+    }
+    let active_focus_warp: WarpChain = if warped_active {
+        bp_warp_ctx
+            .as_ref()
+            .map(|c| c.focus_warp.clone())
+            .unwrap_or_else(|| WarpChain::Affine(local_ctx.focus_to_world))
+    } else {
+        WarpChain::Affine(local_ctx.focus_to_world)
+    };
+    let parent_canon_bounds = {
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for &[x, y] in parent_poly {
+            b[0] = b[0].min(x);
+            b[1] = b[1].min(y);
+            b[2] = b[2].max(x);
+            b[3] = b[3].max(y);
+        }
+        if b[0].is_finite() { b } else { [0.0, 0.0, 1.0, 1.0] }
+    };
 
     let tile_map: HashMap<&str, &[[f64; 2]]> = tile_list
         .iter()
@@ -639,6 +673,24 @@ pub fn ui_blueprint_canvas(
                         "Preview actual shaded fractal colors inside the Blueprint up to the current depth, with high-contrast outlined partition overlays",
                     );
 
+                if has_any_warp {
+                    ui.separator();
+                    let w_resp = ui
+                        .toggle_value(&mut studio.geom.show_warped, "Warped")
+                        .on_hover_text(
+                            "Render the Blueprint in actual warped space (matching the live fractal) instead of flat canonical coordinates",
+                        );
+                    if w_resp.changed() {
+                        studio.geom.camera.pending_fit = Some(FitRequest::Focus);
+                    }
+                    if studio.geom.show_warped && !studio.geom.canonical_frame {
+                        ui.toggle_value(&mut studio.geom.show_warp_grid, "Warp Grid")
+                            .on_hover_text(
+                                "Overlay the implicit (u, v) coordinate grid created by the active outer and child interior warps",
+                            );
+                    }
+                }
+
                 ui.separator();
                 let prev_frame = studio.geom.canonical_frame;
                 ui.selectable_value(&mut studio.geom.canonical_frame, false, "In-Place")
@@ -747,6 +799,84 @@ pub fn ui_blueprint_canvas(
             });
         });
 
+    // Interactive Fundamental-Cell Placement HUD banner (when placing a warp cell inside a tile!)
+    let mut apply_placement_now: Option<super::geom_editor::WarpCellPlacementState> = None;
+    let mut cancel_placement_now = false;
+    if let Some(ref mut place) = studio.geom.warp_cell_placement {
+        let preview_plan = super::warp_ui::compute_warp_cell_clip_preview(
+            parent_poly,
+            place.center,
+            place.radius,
+            place.angle_offset,
+        );
+        let plan_summary = if preview_plan.encloses_tile {
+            "Encloses whole tile (0 cuts, wraps tile)".to_string()
+        } else if preview_plan.strictly_interior {
+            format!(
+                "Interior disk ({} cuts: 4 arcs + 2 bridges -> new circular tile + spandrels)",
+                preview_plan.cuts.len()
+            )
+        } else {
+            format!(
+                "Will carve {} curved cut(s) ({} ∂T hits) -> new warped tile + spandrels",
+                preview_plan.cuts.len(),
+                preview_plan.boundary_hits.len()
+            )
+        };
+        let commit_label = if preview_plan.encloses_tile {
+            "✓ Wrap Tile with Warp"
+        } else {
+            "✓ Carve & Create Warped Tile"
+        };
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(24, 34, 48))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("⊕ Place Warp Cell ({})", place.warp_kind))
+                            .strong()
+                            .color(Color32::from_rgb(105, 235, 255)),
+                    );
+                    ui.label(
+                        egui::RichText::new(plan_summary)
+                            .small()
+                            .color(Color32::from_rgb(255, 220, 115)),
+                    );
+                    ui.separator();
+                    if place.warp_kind == "concentric" {
+                        ui.label(egui::RichText::new("Twist:").small());
+                        ui.add(egui::DragValue::new(&mut place.turns).speed(0.05).range(-4.0..=4.0));
+                    } else {
+                        ui.label(egui::RichText::new("Turns:").small());
+                        ui.add(egui::DragValue::new(&mut place.turns).speed(0.05).range(-3.0..=3.0));
+                        if place.warp_kind != "polar" {
+                            ui.label(egui::RichText::new("Growth:").small());
+                            ui.add(egui::DragValue::new(&mut place.growth).speed(0.05).range(0.2..=4.0));
+                            ui.checkbox(&mut place.enable_peel, "Infinite Peel (∞)");
+                        }
+                    }
+                    if ui
+                        .button(egui::RichText::new(commit_label).strong().color(Color32::from_rgb(120, 255, 165)))
+                        .clicked()
+                    {
+                        apply_placement_now = Some(place.clone());
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel_placement_now = true;
+                    }
+                });
+            });
+    }
+    if let Some(p) = apply_placement_now {
+        studio.geom.warp_cell_placement = None;
+        if let Some(out) = super::warp_ui::apply_warp_cell_placement(studio, &p) {
+            return Some(out);
+        }
+    } else if cancel_placement_now {
+        studio.geom.warp_cell_placement = None;
+    }
+
     // ── Interactive Full-Size Blueprint Canvas ────────────────────────────────
     let avail = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(
@@ -775,9 +905,33 @@ pub fn ui_blueprint_canvas(
 
     // Apply pending camera fit (or smoothly glide during a step-down / step-up transition!)
     let compute_fit = |req: FitRequest| -> ([f64; 2], f64) {
+        let warped_focus_bounds = if warped_active {
+            let mut b = active_focus_warp.conservative_bounds(parent_poly);
+            for peel in &part_decl.peels {
+                let dx = peel.node.shift.node.x;
+                let dy = peel.node.shift.node.y;
+                for &k in &[1.0, 2.0, 4.0] {
+                    let shifted: Vec<[f64; 2]> = parent_poly
+                        .iter()
+                        .map(|&[x, y]| [x + k * dx, y + k * dy])
+                        .collect();
+                    let sb = active_focus_warp.conservative_bounds(&shifted);
+                    b[0] = b[0].min(sb[0]);
+                    b[1] = b[1].min(sb[1]);
+                    b[2] = b[2].max(sb[2]);
+                    b[3] = b[3].max(sb[3]);
+                }
+            }
+            b
+        } else {
+            local_ctx.focus_bounds
+        };
         let (bounds, pad) = match req {
-            FitRequest::Focus => (local_ctx.focus_bounds, 0.24),
-            FitRequest::FullContext => (local_ctx.full_bounds, 0.12),
+            FitRequest::Focus => (warped_focus_bounds, 0.22),
+            FitRequest::FullContext => (
+                if warped_active { warped_focus_bounds } else { local_ctx.full_bounds },
+                0.12,
+            ),
         };
         let w = (bounds[2] - bounds[0]).max(1e-5);
         let h = (bounds[3] - bounds[1]).max(1e-5);
@@ -890,12 +1044,20 @@ pub fn ui_blueprint_canvas(
     draw_grid(&painter, &view, grid_step);
 
     // Mapping between focused partition's canonical coordinates and blueprint world space.
-    // In In-Place Frame, `focus_to_world` places the focused child inside its unwarped parent;
-    // in Canonical Frame (or Depth 0), `focus_to_world` is IDENTITY.
+    // When `warped_active`, maps directly through `active_focus_warp` (with Newton-Raphson inverse);
+    // otherwise uses `local_ctx.focus_to_world` (In-Place affine or Canonical IDENTITY).
     let focus_to_world = local_ctx.focus_to_world;
     let world_to_focus = invert_affine(&focus_to_world).unwrap_or(geom::IDENTITY_TRANSFORM);
-    let canon_to_world = |cp: [f64; 2]| geom::apply_transform(&focus_to_world, cp);
-    let world_to_canon = |wp: [f64; 2]| geom::apply_transform(&world_to_focus, wp);
+    let canon_to_world = |cp: [f64; 2]| active_focus_warp.eval(cp);
+    let world_to_canon = |wp: [f64; 2]| -> [f64; 2] {
+        if warped_active && !active_focus_warp.is_pure_affine() {
+            active_focus_warp
+                .invert(wp, parent_canon_bounds, None)
+                .unwrap_or_else(|| geom::apply_transform(&world_to_focus, wp))
+        } else {
+            geom::apply_transform(&world_to_focus, wp)
+        }
+    };
     let canon_to_screen = |cp: [f64; 2]| view.to_screen(canon_to_world(cp));
     let screen_to_canon = |sp: Pos2| world_to_canon(view.to_world(sp));
 
@@ -941,10 +1103,26 @@ pub fn ui_blueprint_canvas(
             let focus_slots = slot_chain.last().map(|v| v.as_slice());
             let focus_depth = studio.geom.focus_stack.len() as u32;
 
-            // Shade surrounding siblings for the immediate ancestor (1 step, skipping the focused child)
             let mut ctx_polys = Vec::new();
             if studio.geom.up_depth > 0 {
-                if let Some(anc) = local_ctx.nodes.iter().find(|n| n.is_ancestor && n.rel_depth == -1) {
+                if warped_active {
+                    if let Some(anc) = bp_warp_ctx
+                        .as_ref()
+                        .and_then(|wc| wc.ancestors.iter().find(|a| a.rel_depth == -1))
+                    {
+                        ctx_polys = evaluate_shaded_preview_warped(
+                            prog,
+                            uniform_values,
+                            &anc.tile_name,
+                            &anc.warp,
+                            Some(&anc.slots),
+                            anc.depth,
+                            1,
+                            Some(anc.focused_child_idx),
+                            1024,
+                        );
+                    }
+                } else if let Some(anc) = local_ctx.nodes.iter().find(|n| n.is_ancestor && n.rel_depth == -1) {
                     let anc_slots = if !studio.geom.focus_stack.is_empty() && slot_chain.len() >= 2 {
                         Some(slot_chain[slot_chain.len() - 2].as_slice())
                     } else {
@@ -976,17 +1154,35 @@ pub fn ui_blueprint_canvas(
                 }
             }
 
-            let foc_polys = evaluate_shaded_preview(
-                prog,
-                uniform_values,
-                &sel_key.0,
-                focus_to_world,
-                focus_slots,
-                focus_depth,
-                (studio.geom.down_depth + 1) as u32,
-                None,
-                4096,
-            );
+            let foc_polys = if warped_active {
+                let slots_ref = bp_warp_ctx
+                    .as_ref()
+                    .map(|c| c.focus_slots.as_slice())
+                    .or(focus_slots);
+                evaluate_shaded_preview_warped(
+                    prog,
+                    uniform_values,
+                    &sel_key.0,
+                    &active_focus_warp,
+                    slots_ref,
+                    focus_depth,
+                    (studio.geom.down_depth + 1) as u32,
+                    None,
+                    4096,
+                )
+            } else {
+                evaluate_shaded_preview(
+                    prog,
+                    uniform_values,
+                    &sel_key.0,
+                    focus_to_world,
+                    focus_slots,
+                    focus_depth,
+                    (studio.geom.down_depth + 1) as u32,
+                    None,
+                    4096,
+                )
+            };
             (foc_polys, ctx_polys)
         } else {
             (Vec::new(), Vec::new())
@@ -997,16 +1193,28 @@ pub fn ui_blueprint_canvas(
 
     if show_colors {
         for sp in &shaded_context_polys {
-            let pts: Vec<Pos2> = sp.polygon.iter().map(|&p| view.to_screen(p)).collect();
             let fill = dim_rgba_for_context(sp.rgba, 0.45);
-            draw_filled_poly(&painter, &pts, &sp.polygon, fill, Stroke::NONE);
+            draw_shaded_preview_poly(&painter, &view, sp, fill);
         }
     }
-    for node in &local_ctx.nodes {
-        if node.is_focus || node.rel_depth > 0 {
-            continue;
+    if warped_active {
+        if studio.geom.up_depth > 0 {
+            if let Some(ref wc) = bp_warp_ctx {
+                for anc in &wc.ancestors {
+                    if (-anc.rel_depth) as usize > studio.geom.up_depth {
+                        continue;
+                    }
+                    draw_warped_ancestor_context(&painter, &view, anc, show_colors);
+                }
+            }
         }
-        draw_context_node(&painter, &view, node, show_colors);
+    } else {
+        for node in &local_ctx.nodes {
+            if node.is_focus || node.rel_depth > 0 {
+                continue;
+            }
+            draw_context_node(&painter, &view, node, show_colors);
+        }
     }
 
     // Build lookup of focused partition vertices (canonical for AST edits, world for display/hit-testing)
@@ -1036,13 +1244,57 @@ pub fn ui_blueprint_canvas(
         &child_names,
     );
 
+    // Compute unwarped periodic wrapping range & universal pulled-back boundary curve W^{-1}(∂T)
+    // whenever viewing a Type-2 chart warp in unwarped (u, v) mode!
+    let unwarped_root_op = if !warped_active {
+        program.and_then(|prog| eval_root_warp_op(prog, uniform_values))
+    } else {
+        None
+    };
+    let periodic_v_active = unwarped_root_op.as_ref().map_or(false, |op| op.is_periodic_v());
+    let wrap_v_range: (i32, i32) = if periodic_v_active {
+        let top_c = geom::apply_transform(&world_to_focus, view.to_world(Pos2::new(rect.center().x, rect.top())));
+        let bot_c = geom::apply_transform(&world_to_focus, view.to_world(Pos2::new(rect.center().x, rect.bottom())));
+        let v_lo = top_c[1].min(bot_c[1]);
+        let v_hi = top_c[1].max(bot_c[1]);
+        let k_min = (v_lo.floor() as i32 - 1).clamp(-12, 0);
+        let k_max = (v_hi.ceil() as i32 + 1).clamp(0, 12);
+        (k_min, k_max)
+    } else {
+        (0, 0)
+    };
+    let unwarped_clip_curve: Option<(Vec<[f64; 2]>, bool)> = if let (Some(prog), Some(ref root_op)) =
+        (program, &unwarped_root_op)
+    {
+        prog.root_clip_shape(uniform_values)
+            .and_then(|clip| root_op.boundary_uv_curve_continuous(&clip, 240))
+            .map(|(curve, _)| (curve, root_op.is_periodic_v()))
+    } else {
+        None
+    };
+
+    // ── Layer 1.8: Infinite Periodic Wrapped Copies (v + k) in Unwarped Mode ──
+    if periodic_v_active && (wrap_v_range.0 < 0 || wrap_v_range.1 > 0) {
+        draw_unwarped_periodic_wrap_copies(
+            &painter,
+            &view,
+            &focus_to_world,
+            parent_poly,
+            part_decl,
+            &preview.faces,
+            &all_verts,
+            wrap_v_range,
+            show_colors,
+        );
+    }
+
     // ── Layer 2: Focused Child Faces (or Shaded Color Preview) ───────────────
     if show_colors && !shaded_focus_polys.is_empty() {
         for sp in &shaded_focus_polys {
-            let pts: Vec<Pos2> = sp.polygon.iter().map(|&p| view.to_screen(p)).collect();
             let fill = rgba_f32_to_color32(sp.rgba);
-            draw_filled_poly(&painter, &pts, &sp.polygon, fill, Stroke::NONE);
+            draw_shaded_preview_poly(&painter, &view, sp, fill);
             if sp.stopped_no_rule {
+                let pts: Vec<Pos2> = sp.polygon.iter().map(|&p| view.to_screen(p)).collect();
                 let lum = 0.299 * sp.rgba[0] + 0.587 * sp.rgba[1] + 0.114 * sp.rgba[2];
                 let hatch_col = if lum > 0.5 {
                     Color32::from_rgba_unmultiplied(15, 18, 24, 95)
@@ -1055,14 +1307,92 @@ pub fn ui_blueprint_canvas(
     }
 
     let mut selected_face_polys: Vec<Vec<Pos2>> = Vec::new();
+    let finite_face_count = preview.faces.iter().filter(|f| !f.is_peel).count();
     for face in &preview.faces {
-        let pts: Vec<Pos2> = face.polygon.iter().map(|&p| canon_to_screen(p)).collect();
+        if face.is_peel {
+            let selected = studio.geom.selection == BlueprintSelection::Face(face.index)
+                || studio.rules.selected_children.contains(&face.index);
+            let peel_idx = (face.index as usize).saturating_sub(finite_face_count);
+            let shift = part_decl
+                .peels
+                .get(peel_idx)
+                .map(|p| [p.node.shift.node.x, p.node.shift.node.y])
+                .unwrap_or([1.0, 0.0]);
+            if warped_active {
+                // In warped mode, the infinite peel remainder is the ENTIRE inner ~square/disk core
+                // bounded by the single seam edge (`u = 1` for rightward peel, `u = 0` for leftward peel)!
+                let seam_ring = sample_peel_core_ring_warped(parent_poly, shift, &active_focus_warp, 48);
+                let limit_pt = active_focus_warp.eval([
+                    geom::interior_point(parent_poly)[0] + 14.0 * shift[0],
+                    geom::interior_point(parent_poly)[1] + 14.0 * shift[1],
+                ]);
+                let pts: Vec<Pos2> = seam_ring.iter().map(|&p| view.to_screen(p)).collect();
+                if pts.len() >= 3 {
+                    let fill = if selected {
+                        Color32::from_rgba_unmultiplied(105, 225, 255, 52)
+                    } else {
+                        Color32::from_rgba_unmultiplied(150, 120, 255, 34)
+                    };
+                    if !show_colors {
+                        draw_fan_mesh(&painter, view.to_screen(limit_pt), &pts, fill);
+                    }
+                    let stroke_col = if selected {
+                        Color32::from_rgb(115, 245, 255)
+                    } else {
+                        Color32::from_rgba_unmultiplied(185, 160, 255, 210)
+                    };
+                    for i in 0..pts.len() {
+                        draw_contrasting_segment(
+                            &painter,
+                            pts[i],
+                            pts[(i + 1) % pts.len()],
+                            if selected { 2.2 } else { 1.5 },
+                            stroke_col,
+                            !selected,
+                            show_colors,
+                        );
+                    }
+                    if selected {
+                        selected_face_polys.push(pts);
+                    }
+                }
+            } else {
+                // In unwarped mode, draw the infinite peel extending endlessly off the screen edge!
+                let pts_first = draw_unwarped_infinite_peel(
+                    &painter,
+                    &view,
+                    &focus_to_world,
+                    parent_poly,
+                    shift,
+                    selected,
+                    show_colors,
+                );
+                if selected && pts_first.len() >= 3 {
+                    selected_face_polys.push(pts_first);
+                }
+            }
+            continue;
+        }
+
         let selected = studio.geom.selection == BlueprintSelection::Face(face.index)
             || studio.rules.selected_children.contains(&face.index);
         let child_is_leaf = face
             .matched_tile
             .as_deref()
             .map_or(false, |t| !has_rule_for_tile(&file_snapshot, t));
+
+        // Look up this face's exact child_warp (includes curved CoonsQuad/CurvedTri + parent warp)
+        let child_warp_for_face = bp_warp_ctx
+            .as_ref()
+            .and_then(|wc| wc.child_warps.iter().find(|(ci, _, _, _, _)| *ci == face.index))
+            .map(|(_, w, c, _, _)| (w, c));
+
+        let world_face_poly = if warped_active || !face.edge_curves.is_empty() {
+            sample_face_boundary_warped(face, &active_focus_warp, 16)
+        } else {
+            face.polygon.iter().map(|&p| canon_to_world(p)).collect()
+        };
+        let pts: Vec<Pos2> = world_face_poly.iter().map(|&p| view.to_screen(p)).collect();
 
         if show_colors && !shaded_focus_polys.is_empty() {
             if !selected {
@@ -1091,8 +1421,20 @@ pub fn ui_blueprint_canvas(
             } else {
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 228, 245, 75))
             };
-            draw_filled_poly(&painter, &pts, &face.polygon, fill, stroke);
-            if child_is_leaf {
+            if warped_active {
+                // Always fill warped faces via 2D parametric mesh (eliminates annulus ear-clipping wedges!)
+                if let Some((cw, ccanon)) = child_warp_for_face {
+                    draw_warped_parametric_fill(&painter, &view, ccanon, cw, 18, fill);
+                } else {
+                    draw_warped_parametric_fill(&painter, &view, &face.polygon, &active_focus_warp, 18, fill);
+                }
+                if stroke.width > 0.0 && stroke.color.a() > 0 && pts.len() >= 3 {
+                    painter.add(egui::Shape::closed_line(pts.clone(), stroke));
+                }
+            } else {
+                draw_filled_poly(&painter, &pts, &world_face_poly, fill, stroke);
+            }
+            if child_is_leaf && !warped_active {
                 draw_leaf_hatch(
                     &painter,
                     &pts,
@@ -1102,42 +1444,100 @@ pub fn ui_blueprint_canvas(
             }
         }
         if selected {
-            selected_face_polys.push(pts);
+            // For a full-ring peel band in warped mode, glow along the outer boundary rather than a self-touching seam!
+            if warped_active && !part_decl.peels.is_empty() && finite_face_count == 1 {
+                let outer_ring = sample_peel_outer_ring_warped(
+                    parent_poly,
+                    [part_decl.peels[0].node.shift.node.x, part_decl.peels[0].node.shift.node.y],
+                    &active_focus_warp,
+                    48,
+                );
+                selected_face_polys.push(outer_ring.iter().map(|&p| view.to_screen(p)).collect());
+            } else {
+                selected_face_polys.push(pts);
+            }
         }
 
-        if let (Some(base_xf), Some(tname)) = (face.similarity_transform, face.matched_tile.as_deref()) {
-            let eff_xf = effective_child_transform(
-                &file_snapshot,
-                studio.normalized.as_ref(),
-                &sel_key.0,
-                &sel_key.1,
-                face.index,
-                face.name.as_deref(),
-                tname,
-                base_xf,
-                &tile_map,
-            );
-            let world_child_xf = geom::compose_transforms(&focus_to_world, &eff_xf);
-            let has_align = child_alignments
-                .get(face.index as usize)
-                .and_then(|a| a.as_ref())
-                .is_some();
-            if let Some((_, child_canon)) = tile_list.iter().find(|(n, _)| n == tname) {
-                let arrow_col = if has_align {
-                    Color32::from_rgb(255, 220, 90)
-                } else if show_colors {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 230)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 145)
-                };
-                draw_orientation_glyph_styled(
-                    &painter,
-                    &view,
-                    &world_child_xf,
-                    child_canon,
-                    arrow_col,
-                    show_colors.then_some(Color32::from_rgba_unmultiplied(8, 10, 14, 215)),
+        if !warped_active {
+            if let (Some(base_xf), Some(tname)) = (face.similarity_transform, face.matched_tile.as_deref()) {
+                let eff_xf = effective_child_transform(
+                    &file_snapshot,
+                    studio.normalized.as_ref(),
+                    &sel_key.0,
+                    &sel_key.1,
+                    face.index,
+                    face.name.as_deref(),
+                    tname,
+                    base_xf,
+                    &tile_map,
                 );
+                let world_child_xf = geom::compose_transforms(&focus_to_world, &eff_xf);
+                let has_align = child_alignments
+                    .get(face.index as usize)
+                    .and_then(|a| a.as_ref())
+                    .is_some();
+                if let Some((_, child_canon)) = tile_list.iter().find(|(n, _)| n == tname) {
+                    let arrow_col = if has_align {
+                        Color32::from_rgb(255, 220, 90)
+                    } else if show_colors {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 145)
+                    };
+                    draw_orientation_glyph_styled(
+                        &painter,
+                        &view,
+                        &world_child_xf,
+                        child_canon,
+                        arrow_col,
+                        show_colors.then_some(Color32::from_rgba_unmultiplied(8, 10, 14, 215)),
+                    );
+                }
+            }
+        }
+    }
+
+    // ── Layer 2.5: Implicit Warp Coordinate Grid, Per-Child Interior Warp Grids & Unwarped Clip Curves ─
+    if !warped_active {
+        // Show universal pulled-back boundary curve W^{-1}(∂T) for ANY containing shape
+        // (square, triangle, pentagon, circle, curved tile) repeated smoothly across all periodic wraps!
+        if let Some((ref curve, is_per_v)) = unwarped_clip_curve {
+            let range = if is_per_v { wrap_v_range } else { (0, 0) };
+            draw_unwarped_universal_clip_curve(
+                &painter,
+                &view,
+                &focus_to_world,
+                curve,
+                range,
+                show_colors,
+            );
+        }
+    }
+    if warped_active && studio.geom.show_warp_grid {
+        draw_warped_coordinate_grid(&painter, &view, parent_poly, &active_focus_warp, 8, show_colors);
+        if let Some(ref wctx) = bp_warp_ctx {
+            for (ci, child_warp, child_canon, has_interior, is_peel) in &wctx.child_warps {
+                if *has_interior && !is_peel {
+                    let is_sel = studio.geom.selection == BlueprintSelection::Face(*ci)
+                        || studio.rules.selected_children.contains(ci);
+                    draw_child_warp_subgrid(&painter, &view, child_canon, child_warp, 7, is_sel, show_colors);
+                }
+            }
+        }
+        // Subtle nested peel rings strictly inside the central core (only seam rings, no crossing spokes!)
+        for peel in &part_decl.peels {
+            let shift = [peel.node.shift.node.x, peel.node.shift.node.y];
+            for step in 2..=5 {
+                let k = step as f64;
+                let alpha = (95u8).saturating_sub((step as u8) * 16);
+                let col = Color32::from_rgba_unmultiplied(175, 145, 255, alpha);
+                let u_seam = if shift[0] >= 0.0 { k } else { 1.0 - k };
+                let mut prev = view.to_screen(active_focus_warp.eval([u_seam, 0.0]));
+                for s in 1..=36 {
+                    let cur = view.to_screen(active_focus_warp.eval([u_seam, s as f64 / 36.0]));
+                    painter.line_segment([prev, cur], Stroke::new(1.0, col));
+                    prev = cur;
+                }
             }
         }
     }
@@ -1165,35 +1565,61 @@ pub fn ui_blueprint_canvas(
     }
 
     // ── Layer 3: Descendant Context Nodes (rel_depth > 0) ─────────────────────
-    for node in &local_ctx.nodes {
-        if node.rel_depth <= 0 {
-            continue;
+    if !warped_active {
+        for node in &local_ctx.nodes {
+            if node.rel_depth <= 0 {
+                continue;
+            }
+            let node_has_rule = has_rule_for_tile(&file_snapshot, &node.tile_name);
+            if show_colors && !node_has_rule && node.rel_depth > 1 {
+                continue;
+            }
+            draw_descendant_node(&painter, &view, node, node_has_rule, show_colors);
         }
-        let node_has_rule = has_rule_for_tile(&file_snapshot, &node.tile_name);
-        if show_colors && !node_has_rule && node.rel_depth > 1 {
-            continue;
-        }
-        draw_descendant_node(&painter, &view, node, node_has_rule, show_colors);
     }
 
     // Draw focused face labels on top of descendant cuts so they stay legible
     for face in &preview.faces {
-        let center = canon_to_screen(geom::interior_point(&face.polygon));
+        let center = if face.is_peel && warped_active {
+            let peel_idx = (face.index as usize).saturating_sub(finite_face_count);
+            let shift = part_decl
+                .peels
+                .get(peel_idx)
+                .map(|p| [p.node.shift.node.x, p.node.shift.node.y])
+                .unwrap_or([1.0, 0.0]);
+            let c0 = geom::interior_point(parent_poly);
+            view.to_screen(active_focus_warp.eval([c0[0] + 14.0 * shift[0], c0[1] + 14.0 * shift[1]]))
+        } else {
+            canon_to_screen(geom::interior_point(&face.polygon))
+        };
         let align_tag = child_alignments
             .get(face.index as usize)
             .and_then(|a| a.as_ref())
             .map(|(_, e)| format!(" [{e}]"))
             .unwrap_or_default();
+        let warp_tag = bp_warp_ctx
+            .as_ref()
+            .and_then(|wc| wc.child_warps.iter().find(|(ci, _, _, _, _)| *ci == face.index))
+            .map(|(_, _, _, has_int, is_peel)| {
+                if *is_peel {
+                    " [peel ∞]"
+                } else if *has_int {
+                    " [warped]"
+                } else {
+                    ""
+                }
+            })
+            .unwrap_or(if face.is_peel { " [peel ∞]" } else { "" });
         let child_is_leaf = face
             .matched_tile
             .as_deref()
             .map_or(false, |t| !has_rule_for_tile(&file_snapshot, t));
         let leaf_tag = if child_is_leaf { " · leaf" } else { "" };
         let label = match (&face.name, &face.matched_tile) {
-            (Some(nm), Some(t)) => format!("{}: {nm}{align_tag}\n({t}{leaf_tag})", face.index),
-            (Some(nm), None) => format!("{}: {nm}\n(?)", face.index),
-            (None, Some(t)) => format!("{}{align_tag}\n({t}{leaf_tag})", face.index),
-            (None, None) => format!("{}\n(unmatched)", face.index),
+            (Some(nm), Some(t)) => format!("{}: {nm}{align_tag}{warp_tag}\n({t}{leaf_tag})", face.index),
+            (Some(nm), None) => format!("{}: {nm}{warp_tag}\n(?)", face.index),
+            (None, Some(t)) => format!("{}{align_tag}{warp_tag}\n({t}{leaf_tag})", face.index),
+            (None, None) => format!("{}{warp_tag}\n(unmatched)", face.index),
         };
         let text_col = if child_is_leaf {
             Color32::from_rgb(255, 215, 125)
@@ -1240,23 +1666,22 @@ pub fn ui_blueprint_canvas(
         let edge_curve = parent_tile_curves
             .iter()
             .find(|(ei, _)| *ei == i)
-            .map(|(_, c)| c);
-        if let Some(ec) = edge_curve {
-            if *ec != frac_lang::ast::EdgeCurve::Line {
-                draw_curved_edge_world(
-                    &painter,
-                    &view,
-                    &focus_to_world,
-                    parent_poly[i],
-                    parent_poly[j],
-                    ec,
-                    2.4,
-                    boundary_col,
-                    !focus_has_rule && !studio.geom.edit_tile_shape,
-                    show_colors,
-                );
-                continue;
-            }
+            .map(|(_, c)| c)
+            .unwrap_or(&frac_lang::ast::EdgeCurve::Line);
+        if *edge_curve != frac_lang::ast::EdgeCurve::Line || !active_focus_warp.is_pure_affine() {
+            draw_curved_edge_world(
+                &painter,
+                &view,
+                &active_focus_warp,
+                parent_poly[i],
+                parent_poly[j],
+                edge_curve,
+                2.4,
+                boundary_col,
+                !focus_has_rule && !studio.geom.edit_tile_shape,
+                show_colors,
+            );
+            continue;
         }
         draw_contrasting_segment(
             &painter,
@@ -1273,7 +1698,7 @@ pub fn ui_blueprint_canvas(
     let hover_pos = resp.hover_pos();
     let hovered_vertex = hover_pos.and_then(|hp| find_nearest_vertex(&all_verts_world, &view, hp, 12.0));
     let hovered_cut = if hovered_vertex.is_none() {
-        hover_pos.and_then(|hp| find_nearest_cut(part_decl, &all_verts_world, &view, hp, 10.0))
+        hover_pos.and_then(|hp| find_nearest_cut_warped(part_decl, &all_verts, &active_focus_warp, &view, hp, 10.0))
     } else {
         None
     };
@@ -1342,14 +1767,14 @@ pub fn ui_blueprint_canvas(
             } else {
                 (Color32::from_rgb(255, 218, 110), 2.4)
             };
-            if cut.node.curve != frac_lang::ast::EdgeCurve::Line {
-                let ca = all_verts.iter().find(|(n, _, _)| n == &cut.node.from.0.node).map(|(_, p, _)| *p);
-                let cb = all_verts.iter().find(|(n, _, _)| n == &cut.node.to.0.node).map(|(_, p, _)| *p);
+            let ca = all_verts.iter().find(|(n, _, _)| n == &cut.node.from.0.node).map(|(_, p, _)| *p);
+            let cb = all_verts.iter().find(|(n, _, _)| n == &cut.node.to.0.node).map(|(_, p, _)| *p);
+            if cut.node.curve != frac_lang::ast::EdgeCurve::Line || !active_focus_warp.is_pure_affine() {
                 if let (Some(pca), Some(pcb)) = (ca, cb) {
                     draw_curved_edge_world(
                         &painter,
                         &view,
-                        &focus_to_world,
+                        &active_focus_warp,
                         pca,
                         pcb,
                         &cut.node.curve,
@@ -1365,7 +1790,34 @@ pub fn ui_blueprint_canvas(
                 draw_contrasting_segment(&painter, sa, sb, width, col, false, show_colors);
             }
 
+            // Interactive on-canvas arc bulge diamond handle (drag perpendicular to bend cut into an arc!)
+            let is_dragging_bulge = studio.geom.dragging_cut_bulge == Some(ci);
+            if is_sel || is_dragging_bulge || (is_hover_this && studio.geom.tool == PartitionTool::Select) {
+                if let (Some(pca), Some(pcb)) = (ca, cb) {
+                    let ce = ast_curve_to_warp(pca, pcb, &cut.node.curve);
+                    let mid_sp = view.to_screen(active_focus_warp.eval(ce.eval(0.5)));
+                    let r = if is_dragging_bulge { 7.0 } else { 5.5 };
+                    let diamond = vec![
+                        mid_sp + Vec2::new(0.0, -r),
+                        mid_sp + Vec2::new(r, 0.0),
+                        mid_sp + Vec2::new(0.0, r),
+                        mid_sp + Vec2::new(-r, 0.0),
+                    ];
+                    let fill = if is_dragging_bulge {
+                        Color32::from_rgb(255, 120, 235)
+                    } else {
+                        Color32::from_rgb(240, 145, 255)
+                    };
+                    painter.add(egui::Shape::convex_polygon(
+                        diamond,
+                        fill,
+                        Stroke::new(1.5, Color32::from_rgb(15, 18, 26)),
+                    ));
+                }
+            }
+
             if movable
+                && !is_dragging_bulge
                 && (is_sel || is_dragging_this || (is_hover_this && studio.geom.tool == PartitionTool::Select))
             {
                 let d = sb - sa;
@@ -1559,17 +2011,56 @@ pub fn ui_blueprint_canvas(
                 }
             }
             PartitionTool::AddInteriorPt => {
-                let (w_canon, hit_ctx) =
-                    snap_canon_with_context(hp, &world_to_focus, &context_snap_pts, &view, studio.geom.snap);
+                let (w_canon, hit_ctx, hit_curve) = snap_canon_with_clip_curve(
+                    hp,
+                    &world_to_focus,
+                    &focus_to_world,
+                    &context_snap_pts,
+                    unwarped_clip_curve.as_ref().map(|(c, pv)| (c.as_slice(), *pv)),
+                    wrap_v_range,
+                    &view,
+                    studio.geom.snap,
+                );
                 let sp = canon_to_screen(w_canon);
-                let col = if hit_ctx { Color32::from_rgb(245, 115, 255) } else { Color32::from_rgb(255, 200, 90) };
-                painter.circle_stroke(sp, 7.5, Stroke::new(2.0, col));
+                let col = if hit_curve {
+                    Color32::from_rgb(255, 205, 70)
+                } else if hit_ctx {
+                    Color32::from_rgb(245, 115, 255)
+                } else {
+                    Color32::from_rgb(255, 200, 90)
+                };
+                painter.circle_stroke(sp, if hit_curve { 9.0 } else { 7.5 }, Stroke::new(2.2, col));
+                if hit_curve {
+                    draw_contrasting_label(
+                        &painter,
+                        sp + Vec2::new(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "∂T curve",
+                        egui::FontId::monospace(10.0),
+                        col,
+                        show_colors,
+                    );
+                }
             }
             PartitionTool::AddAuxPt => {
-                let (w_canon, hit_ctx) =
-                    snap_canon_with_context(hp, &world_to_focus, &context_snap_pts, &view, studio.geom.snap);
+                let (w_canon, hit_ctx, hit_curve) = snap_canon_with_clip_curve(
+                    hp,
+                    &world_to_focus,
+                    &focus_to_world,
+                    &context_snap_pts,
+                    unwarped_clip_curve.as_ref().map(|(c, pv)| (c.as_slice(), *pv)),
+                    wrap_v_range,
+                    &view,
+                    studio.geom.snap,
+                );
                 let sp = canon_to_screen(w_canon);
-                let col = if hit_ctx { Color32::from_rgb(255, 145, 255) } else { Color32::from_rgb(205, 130, 255) };
+                let col = if hit_curve {
+                    Color32::from_rgb(255, 205, 70)
+                } else if hit_ctx {
+                    Color32::from_rgb(255, 145, 255)
+                } else {
+                    Color32::from_rgb(205, 130, 255)
+                };
                 let d = 7.5;
                 painter.add(egui::Shape::closed_line(
                     vec![
@@ -1580,6 +2071,17 @@ pub fn ui_blueprint_canvas(
                     ],
                     Stroke::new(2.0, col),
                 ));
+                if hit_curve {
+                    draw_contrasting_label(
+                        &painter,
+                        sp + Vec2::new(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "∂T curve",
+                        egui::FontId::monospace(10.0),
+                        col,
+                        show_colors,
+                    );
+                }
             }
             PartitionTool::DrawCut => {
                 if let Some(start_name) = &studio.geom.cut_start_vertex {
@@ -1997,8 +2499,190 @@ pub fn ui_blueprint_canvas(
         }
     }
 
-    // ── Pointer Interactions (primary button, skipping while Space-panning) ───
-    if !space_held {
+    // ── Layer 7.5: Interactive Fundamental-Cell Placement Overlay & Handle Dragging ─
+    let placement_consumed_pointer = if let Some(ref mut place) = studio.geom.warp_cell_placement {
+        let c_scr = canon_to_screen(place.center);
+        let rim_canon = [
+            place.center[0] + place.radius * place.angle_offset.cos(),
+            place.center[1] + place.radius * place.angle_offset.sin(),
+        ];
+        let rim_scr = canon_to_screen(rim_canon);
+
+        // Compute live clipping geometry plan (exact intersections with ∂T + interior curved cuts!)
+        let clip_plan = super::warp_ui::compute_warp_cell_clip_preview(
+            parent_poly,
+            place.center,
+            place.radius,
+            place.angle_offset,
+        );
+
+        // Draw faint dashed outer cell boundary (shows full cell extent, including portion clipped outside ∂T)
+        let r_outer = place.radius.max(0.02);
+        let r_inner = if place.warp_kind == "polar" || place.warp_kind == "concentric" {
+            r_outer * 0.20
+        } else {
+            r_outer * (-place.growth.abs().max(0.15)).exp()
+        };
+        let outer_segs = 72usize;
+        for i in 0..outer_segs {
+            if i % 2 != 0 {
+                continue;
+            }
+            let a0 = std::f64::consts::TAU * (i as f64 / outer_segs as f64);
+            let a1 = std::f64::consts::TAU * ((i + 1) as f64 / outer_segs as f64);
+            let p0 = canon_to_screen([place.center[0] + r_outer * a0.cos(), place.center[1] + r_outer * a0.sin()]);
+            let p1 = canon_to_screen([place.center[0] + r_outer * a1.cos(), place.center[1] + r_outer * a1.sin()]);
+            painter.line_segment(
+                [p0, p1],
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 205, 80, 115)),
+            );
+        }
+        // Inner ring & spiral/radial spokes clipped visually to inside `parent_poly`
+        let inner_segs = 48usize;
+        for i in 0..inner_segs {
+            let a0 = std::f64::consts::TAU * (i as f64 / inner_segs as f64);
+            let a1 = std::f64::consts::TAU * ((i + 1) as f64 / inner_segs as f64);
+            let q0 = [place.center[0] + r_inner * a0.cos(), place.center[1] + r_inner * a0.sin()];
+            let q1 = [place.center[0] + r_inner * a1.cos(), place.center[1] + r_inner * a1.sin()];
+            let qm = [0.5 * (q0[0] + q1[0]), 0.5 * (q0[1] + q1[1])];
+            if point_in_poly_2d(qm, parent_poly) {
+                painter.line_segment(
+                    [canon_to_screen(q0), canon_to_screen(q1)],
+                    Stroke::new(1.3, Color32::from_rgba_unmultiplied(100, 230, 255, 165)),
+                );
+            }
+        }
+        for k in 0..8 {
+            let v0 = k as f64 / 8.0;
+            let mut prev_c: Option<[f64; 2]> = None;
+            for s in 0..=16 {
+                let u = s as f64 / 16.0;
+                let r = if place.warp_kind == "polar" || place.warp_kind == "concentric" {
+                    r_outer * (1.0 - u) + r_inner * u
+                } else {
+                    r_outer * (-place.growth.abs().max(0.15) * u).exp()
+                };
+                let ang = place.angle_offset + std::f64::consts::TAU * (v0 + place.turns * u);
+                let qc = [place.center[0] + r * ang.cos(), place.center[1] + r * ang.sin()];
+                if let Some(pc) = prev_c {
+                    let qm = [0.5 * (pc[0] + qc[0]), 0.5 * (pc[1] + qc[1])];
+                    if point_in_poly_2d(qm, parent_poly) {
+                        painter.line_segment(
+                            [canon_to_screen(pc), canon_to_screen(qc)],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(140, 220, 255, 115)),
+                        );
+                    }
+                }
+                prev_c = Some(qc);
+            }
+        }
+
+        // Draw planned carved clipping cuts in bold glowing gold!
+        for &(from_ref, to_ref, bulge) in &clip_plan.cuts {
+            let pa = clip_plan.resolve_pt(from_ref, parent_poly);
+            let pb = clip_plan.resolve_pt(to_ref, parent_poly);
+            let is_curved = bulge.abs() > 1e-6;
+            let edge = if is_curved {
+                frac_lang::warp::CurveEdge::Arc { a: pa, b: pb, bulge }
+            } else {
+                frac_lang::warp::CurveEdge::Line { a: pa, b: pb }
+            };
+            let steps = if is_curved { 24 } else { 2 };
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|s| canon_to_screen(edge.eval(s as f64 / steps as f64)))
+                .collect();
+            let aura_col = if is_curved {
+                Color32::from_rgba_unmultiplied(255, 195, 55, 78)
+            } else {
+                Color32::from_rgba_unmultiplied(120, 235, 255, 65)
+            };
+            let core_col = if is_curved {
+                Color32::from_rgb(255, 220, 75)
+            } else {
+                Color32::from_rgb(130, 240, 255)
+            };
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(6.5, aura_col)));
+            painter.add(egui::Shape::line(pts, Stroke::new(2.8, core_col)));
+        }
+
+        // Draw crisp intersection dots on ∂T (green) and interior split points (cyan)
+        for &(_, _, pos, _) in &clip_plan.boundary_hits {
+            let sp = canon_to_screen(pos);
+            painter.circle_filled(sp, 5.2, Color32::from_rgb(80, 255, 145));
+            painter.circle_stroke(sp, 5.2, Stroke::new(1.5, Color32::from_rgb(12, 24, 18)));
+        }
+        for &pos in &clip_plan.interior_pts {
+            let sp = canon_to_screen(pos);
+            painter.circle_filled(sp, 4.5, Color32::from_rgb(100, 235, 255));
+            painter.circle_stroke(sp, 4.5, Stroke::new(1.4, Color32::from_rgb(12, 22, 32)));
+        }
+        // Radius arm + Center & Rim draggable handles
+        painter.line_segment([c_scr, rim_scr], Stroke::new(1.8, Color32::from_rgb(255, 215, 95)));
+        painter.circle_filled(c_scr, 7.5, Color32::from_rgb(80, 230, 255));
+        painter.circle_stroke(c_scr, 7.5, Stroke::new(2.0, Color32::from_rgb(15, 22, 32)));
+        let rd = 8.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(rim_scr.x, rim_scr.y - rd),
+                Pos2::new(rim_scr.x + rd, rim_scr.y),
+                Pos2::new(rim_scr.x, rim_scr.y + rd),
+                Pos2::new(rim_scr.x - rd, rim_scr.y),
+            ],
+            Color32::from_rgb(255, 205, 70),
+            Stroke::new(2.0, Color32::from_rgb(18, 22, 30)),
+        ));
+        draw_contrasting_label(
+            &painter,
+            c_scr + Vec2::new(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            &format!("origin ({:.2}, {:.2})", place.center[0], place.center[1]),
+            egui::FontId::monospace(10.0),
+            Color32::from_rgb(110, 238, 255),
+            show_colors,
+        );
+        draw_contrasting_label(
+            &painter,
+            rim_scr + Vec2::new(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            &format!("r={:.2}, θ={:.0}°", place.radius, place.angle_offset.to_degrees()),
+            egui::FontId::monospace(10.0),
+            Color32::from_rgb(255, 215, 95),
+            show_colors,
+        );
+
+        // Handle pointer drags on the two placement handles
+        if !space_held {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    if pos.distance(c_scr) <= 15.0 {
+                        place.dragging_handle = 1;
+                    } else if pos.distance(rim_scr) <= 15.0 {
+                        place.dragging_handle = 2;
+                    }
+                }
+            } else if resp.dragged_by(egui::PointerButton::Primary) && place.dragging_handle != 0 {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let pt = screen_to_canon(pos);
+                    if place.dragging_handle == 1 {
+                        place.center = snap_point(pt, studio.geom.snap);
+                    } else if place.dragging_handle == 2 {
+                        let dx = pt[0] - place.center[0];
+                        let dy = pt[1] - place.center[1];
+                        place.radius = (dx * dx + dy * dy).sqrt().clamp(0.05, 4.0);
+                        place.angle_offset = dy.atan2(dx);
+                    }
+                }
+            } else if resp.drag_stopped() {
+                place.dragging_handle = 0;
+            }
+        }
+        true
+    } else {
+        false
+    };
+
+    // ── Pointer Interactions (primary button, skipping while Space-panning or placing warp cell) ───
+    if !space_held && !placement_consumed_pointer {
         match studio.geom.tool {
             PartitionTool::Select => {
                 if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -2037,9 +2721,34 @@ pub fn ui_blueprint_canvas(
                             }
                         }
 
+                        // 2b. On-canvas cut arc-bulge diamond handle drag (bend any cut smoothly!)
+                        if !started {
+                            for (ci, cut) in part_decl.cuts.iter().enumerate() {
+                                let is_sel_or_hover = studio.geom.selection == BlueprintSelection::Cut(ci)
+                                    || studio.geom.multi_cuts.contains(&ci)
+                                    || hovered_cut == Some(ci);
+                                if !is_sel_or_hover {
+                                    continue;
+                                }
+                                let ca = all_verts.iter().find(|(n, _, _)| n == &cut.node.from.0.node).map(|(_, p, _)| *p);
+                                let cb = all_verts.iter().find(|(n, _, _)| n == &cut.node.to.0.node).map(|(_, p, _)| *p);
+                                if let (Some(pca), Some(pcb)) = (ca, cb) {
+                                    let ce = ast_curve_to_warp(pca, pcb, &cut.node.curve);
+                                    let mid_sp = view.to_screen(active_focus_warp.eval(ce.eval(0.5)));
+                                    if mid_sp.distance(pos) <= 11.0 {
+                                        studio.push_undo_snapshot();
+                                        studio.geom.set_selection(BlueprintSelection::Cut(ci));
+                                        studio.geom.dragging_cut_bulge = Some(ci);
+                                        started = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
                         // 3. Cut or Guide perpendicular drag
                         if !started {
-                            if let Some(cut_idx) = find_nearest_cut(part_decl, &all_verts_world, &view, pos, 10.0) {
+                            if let Some(cut_idx) = find_nearest_cut_warped(part_decl, &all_verts, &active_focus_warp, &view, pos, 10.0) {
                                 studio.geom.set_selection(BlueprintSelection::Cut(cut_idx));
                                 if let Some(cut) = part_decl.cuts.get(cut_idx) {
                                     let a = all_verts.iter().find(|(n, _, _)| n == &cut.node.from.0.node);
@@ -2117,7 +2826,45 @@ pub fn ui_blueprint_canvas(
                 }
 
                 if resp.dragged_by(egui::PointerButton::Primary) {
-                    if let (Some(tdrag), Some(pos)) = (studio.geom.dragging_tile_corner.clone(), resp.interact_pointer_pos()) {
+                    if let (Some(ci), Some(pos)) = (studio.geom.dragging_cut_bulge, resp.interact_pointer_pos()) {
+                        if let Some(cut) = part_decl.cuts.get(ci) {
+                            let ca = all_verts.iter().find(|(n, _, _)| n == &cut.node.from.0.node).map(|(_, p, _)| *p);
+                            let cb = all_verts.iter().find(|(n, _, _)| n == &cut.node.to.0.node).map(|(_, p, _)| *p);
+                            if let (Some(pca), Some(pcb)) = (ca, cb) {
+                                let cur_canon = screen_to_canon(pos);
+                                let dx = pcb[0] - pca[0];
+                                let dy = pcb[1] - pca[1];
+                                let chord = (dx * dx + dy * dy).sqrt();
+                                if chord > 1e-9 {
+                                    // Right-hand unit normal to a -> b (positive bulge bows right)
+                                    let rx = dy / chord;
+                                    let ry = -dx / chord;
+                                    let mid = [(pca[0] + pcb[0]) * 0.5, (pca[1] + pcb[1]) * 0.5];
+                                    let signed_h = (cur_canon[0] - mid[0]) * rx + (cur_canon[1] - mid[1]) * ry;
+                                    let raw_bulge = (2.0 * signed_h / chord).clamp(-1.5, 1.5);
+                                    let chord_mid_sp = view.to_screen(active_focus_warp.eval(mid));
+                                    let new_curve = if chord_mid_sp.distance(pos) < 6.0 || raw_bulge.abs() < 0.015 {
+                                        frac_lang::ast::EdgeCurve::Line
+                                    } else {
+                                        frac_lang::ast::EdgeCurve::Arc {
+                                            bulge: (raw_bulge * 100.0).round() / 100.0,
+                                            bulge_expr: None,
+                                        }
+                                    };
+                                    let key = sel_key.clone();
+                                    outcome = studio.mutate_ast(false, |f| {
+                                        if let Some(p) = find_partition_mut(f, &key.0, &key.1) {
+                                            if let Some(c) = p.cuts.get_mut(ci) {
+                                                c.node.curve = new_curve.clone();
+                                                return true;
+                                            }
+                                        }
+                                        false
+                                    });
+                                }
+                            }
+                        }
+                    } else if let (Some(tdrag), Some(pos)) = (studio.geom.dragging_tile_corner.clone(), resp.interact_pointer_pos()) {
                         let (w, _) =
                             snap_canon_with_context(pos, &world_to_focus, &context_snap_pts, &view, studio.geom.snap);
                         outcome = studio.mutate_ast(false, |f| {
@@ -2136,7 +2883,17 @@ pub fn ui_blueprint_canvas(
                             Some(VertexKind::Edge) => project_onto_boundary(canon_pt, parent_poly, studio.geom.snap)
                                 .unwrap_or_else(|| snap_point(canon_pt, studio.geom.snap)),
                             Some(VertexKind::Interior) | Some(VertexKind::Aux) => {
-                                snap_canon_with_context(pos, &world_to_focus, &context_snap_pts, &view, studio.geom.snap).0
+                                snap_canon_with_clip_curve(
+                                    pos,
+                                    &world_to_focus,
+                                    &focus_to_world,
+                                    &context_snap_pts,
+                                    unwarped_clip_curve.as_ref().map(|(c, pv)| (c.as_slice(), *pv)),
+                                    wrap_v_range,
+                                    &view,
+                                    studio.geom.snap,
+                                )
+                                .0
                             }
                             None => canon_pt,
                         };
@@ -2221,13 +2978,25 @@ pub fn ui_blueprint_canvas(
                     studio.geom.dragging_tile_corner = None;
                     studio.geom.dragging_part_vertex = None;
                     studio.geom.dragging_cut = None;
+                    studio.geom.dragging_cut_bulge = None;
                 }
 
                 // Double-click a matched child face -> step DOWN into that child's partition!
                 if resp.double_clicked() && !studio.geom.edit_tile_shape {
                     if let Some(pos) = resp.interact_pointer_pos() {
+                        let wp_world = view.to_world(pos);
                         let wp_canon = screen_to_canon(pos);
-                        if let Some(face) = preview.faces.iter().find(|f| point_in_poly_2d(wp_canon, &f.polygon)) {
+                        let hit_face = hit_test_blueprint_face(
+                            &preview.faces,
+                            part_decl,
+                            parent_poly,
+                            finite_face_count,
+                            &active_focus_warp,
+                            warped_active,
+                            wp_world,
+                            wp_canon,
+                        );
+                        if let Some(face) = hit_face {
                             step_down_into_face(studio, &file_snapshot, &tile_map, &sel_key, face, now_time);
                         }
                     }
@@ -2269,7 +3038,7 @@ pub fn ui_blueprint_canvas(
                             }
                         }
                         if !picked {
-                            if let Some(cut_idx) = find_nearest_cut(part_decl, &all_verts_world, &view, pos, 10.0) {
+                            if let Some(cut_idx) = find_nearest_cut_warped(part_decl, &all_verts, &active_focus_warp, &view, pos, 10.0) {
                                 if shift {
                                     if !studio.geom.multi_cuts.remove(&cut_idx) {
                                         studio.geom.multi_cuts.insert(cut_idx);
@@ -2293,8 +3062,19 @@ pub fn ui_blueprint_canvas(
                             }
                         }
                         if !picked {
+                            let wp_world = view.to_world(pos);
                             let wp_canon = screen_to_canon(pos);
-                            if let Some(face) = preview.faces.iter().find(|f| point_in_poly_2d(wp_canon, &f.polygon)) {
+                            let hit_face = hit_test_blueprint_face(
+                                &preview.faces,
+                                part_decl,
+                                parent_poly,
+                                finite_face_count,
+                                &active_focus_warp,
+                                warped_active,
+                                wp_world,
+                                wp_canon,
+                            );
+                            if let Some(face) = hit_face {
                                 if studio.geom.selected_child != Some(face.index) {
                                     studio.geom.new_face_tile_name.clear();
                                 }
@@ -2379,8 +3159,16 @@ pub fn ui_blueprint_canvas(
             PartitionTool::AddInteriorPt => {
                 if resp.clicked() {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        let (w, _) =
-                            snap_canon_with_context(pos, &world_to_focus, &context_snap_pts, &view, studio.geom.snap);
+                        let (w, _, _) = snap_canon_with_clip_curve(
+                            pos,
+                            &world_to_focus,
+                            &focus_to_world,
+                            &context_snap_pts,
+                            unwarped_clip_curve.as_ref().map(|(c, pv)| (c.as_slice(), *pv)),
+                            wrap_v_range,
+                            &view,
+                            studio.geom.snap,
+                        );
                         let key = sel_key.clone();
                         outcome = studio.mutate_ast(true, |f| {
                             if let Some(p) = find_partition_mut(f, &key.0, &key.1) {
@@ -2407,8 +3195,16 @@ pub fn ui_blueprint_canvas(
             PartitionTool::AddAuxPt => {
                 if resp.clicked() {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        let (w, _) =
-                            snap_canon_with_context(pos, &world_to_focus, &context_snap_pts, &view, studio.geom.snap);
+                        let (w, _, _) = snap_canon_with_clip_curve(
+                            pos,
+                            &world_to_focus,
+                            &focus_to_world,
+                            &context_snap_pts,
+                            unwarped_clip_curve.as_ref().map(|(c, pv)| (c.as_slice(), *pv)),
+                            wrap_v_range,
+                            &view,
+                            studio.geom.snap,
+                        );
                         let key = sel_key.clone();
                         outcome = studio.mutate_ast(true, |f| {
                             if let Some(p) = find_partition_mut(f, &key.0, &key.1) {
@@ -2865,7 +3661,7 @@ pub fn ui_blueprint_canvas(
                                 }
                                 false
                             });
-                        } else if let Some(cut_idx) = find_nearest_cut(part_decl, &all_verts_world, &view, pos, 10.0) {
+                        } else if let Some(cut_idx) = find_nearest_cut_warped(part_decl, &all_verts, &active_focus_warp, &view, pos, 10.0) {
                             let key = sel_key.clone();
                             outcome = studio.mutate_ast(true, |f| {
                                 if let Some(p) = find_partition_mut(f, &key.0, &key.1) {
@@ -2909,7 +3705,7 @@ pub fn ui_blueprint_canvas(
                     studio.geom.set_selection(BlueprintSelection::CanonicalVertex(vi));
                 }
                 studio.geom.part_context_target = Some(PartitionContextTarget::Vertex { name: vname, kind });
-            } else if let Some(cut_idx) = find_nearest_cut(part_decl, &all_verts_world, &view, pos, 10.0) {
+            } else if let Some(cut_idx) = find_nearest_cut_warped(part_decl, &all_verts, &active_focus_warp, &view, pos, 10.0) {
                 studio.geom.set_selection(BlueprintSelection::Cut(cut_idx));
                 if let Some(cut) = part_decl.cuts.get(cut_idx) {
                     studio.geom.part_context_target = Some(PartitionContextTarget::Cut {
@@ -5557,13 +6353,255 @@ fn dim_rgba_for_context(rgba: [f32; 4], strength: f32) -> Color32 {
     rgba_f32_to_color32([r, g, b, 1.0])
 }
 
-/// Draw a smooth outward-fading perimeter gradient glow outside the boundary of `screen_pts`
-/// so the interior of the selected tile stays untouched.
+fn find_nearest_cut_warped(
+    part: &frac_lang::ast::PartitionDecl,
+    canon_verts: &[(String, [f64; 2], Option<VertexKind>)],
+    warp: &WarpChain,
+    view: &CanvasView,
+    screen_pos: Pos2,
+    max_dist: f32,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (ci, cut) in part.cuts.iter().enumerate() {
+        let a = canon_verts.iter().find(|(n, _, _)| n == &cut.node.from.0.node).map(|(_, p, _)| *p);
+        let b = canon_verts.iter().find(|(n, _, _)| n == &cut.node.to.0.node).map(|(_, p, _)| *p);
+        let (Some(pa), Some(pb)) = (a, b) else { continue };
+        let ce = ast_curve_to_warp(pa, pb, &cut.node.curve);
+        let segs = if ce.is_straight() && warp.is_pure_affine() { 1 } else { 16 };
+        let pts = ce.sample_points(segs);
+        let mut prev = view.to_screen(warp.eval(pts[0]));
+        let mut d_min = f32::INFINITY;
+        for &pt in pts.iter().skip(1) {
+            let cur = view.to_screen(warp.eval(pt));
+            d_min = d_min.min(seg_dist_screen(screen_pos, prev, cur));
+            prev = cur;
+        }
+        if d_min <= max_dist && best.map_or(true, |(_, bd)| d_min < bd) {
+            best = Some((ci, d_min));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn ast_curve_to_warp(
+    canon_a: [f64; 2],
+    canon_b: [f64; 2],
+    curve: &frac_lang::ast::EdgeCurve,
+) -> CurveEdge {
+    match *curve {
+        frac_lang::ast::EdgeCurve::Line => CurveEdge::Line { a: canon_a, b: canon_b },
+        frac_lang::ast::EdgeCurve::Arc { bulge, .. } => {
+            CurveEdge::Arc { a: canon_a, b: canon_b, bulge }
+        }
+        frac_lang::ast::EdgeCurve::Bezier { c1, c2, .. } => CurveEdge::Bezier {
+            a: canon_a,
+            c1: [c1.x, c1.y],
+            c2: [c2.x, c2.y],
+            b: canon_b,
+        },
+    }
+}
+
+/// Sample a preview face's boundary (honoring curved cut edges if present) through `warp`.
+fn sample_face_boundary_warped(
+    face: &frac_lang::api::PreviewFace,
+    warp: &WarpChain,
+    segs_per_edge: usize,
+) -> Vec<[f64; 2]> {
+    let segs = segs_per_edge.max(1);
+    let mut out = Vec::new();
+    if face.edge_curves.len() == face.polygon.len() && !face.edge_curves.is_empty() {
+        for ce in &face.edge_curves {
+            let n = if ce.is_straight() && warp.is_pure_affine() { 1 } else { segs };
+            for k in 0..n {
+                out.push(warp.eval(ce.eval(k as f64 / n as f64)));
+            }
+        }
+    } else {
+        let m = face.polygon.len();
+        let n = if warp.is_pure_affine() { 1 } else { segs };
+        for i in 0..m {
+            let a = face.polygon[i];
+            let b = face.polygon[(i + 1) % m];
+            for k in 0..n {
+                out.push(warp.eval(geom::lerp(a, b, k as f64 / n as f64)));
+            }
+        }
+    }
+    out
+}
+
+/// Draw the implicit `(u, v)` coordinate grid created by `warp` across `canon_poly`:
+/// `u = const` lines in soft cyan, `v = const` lines in soft violet.
+fn draw_warped_coordinate_grid(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    canon_poly: &[[f64; 2]],
+    warp: &WarpChain,
+    divisions: usize,
+    high_contrast: bool,
+) {
+    let n = canon_poly.len();
+    if n < 3 || divisions < 2 {
+        return;
+    }
+    let alpha = if high_contrast { 105 } else { 78 };
+    let u_col = Color32::from_rgba_unmultiplied(85, 220, 255, alpha);
+    let v_col = Color32::from_rgba_unmultiplied(195, 135, 255, alpha);
+    let samples = 36usize;
+
+    if n == 4 {
+        let p00 = canon_poly[0];
+        let p10 = canon_poly[1];
+        let p11 = canon_poly[2];
+        let p01 = canon_poly[3];
+        let eval_uv = |u: f64, v: f64| -> Pos2 {
+            let u1 = 1.0 - u;
+            let v1 = 1.0 - v;
+            let local = [
+                u1 * v1 * p00[0] + u * v1 * p10[0] + u * v * p11[0] + u1 * v * p01[0],
+                u1 * v1 * p00[1] + u * v1 * p10[1] + u * v * p11[1] + u1 * v * p01[1],
+            ];
+            view.to_screen(warp.eval(local))
+        };
+        for k in 1..divisions {
+            let t = k as f64 / divisions as f64;
+            // Constant u = t (varying v: 0..1)
+            let mut prev_u = eval_uv(t, 0.0);
+            let mut prev_v = eval_uv(0.0, t);
+            for s in 1..=samples {
+                let q = s as f64 / samples as f64;
+                let cur_u = eval_uv(t, q);
+                let cur_v = eval_uv(q, t);
+                painter.line_segment([prev_u, cur_u], Stroke::new(1.0, u_col));
+                painter.line_segment([prev_v, cur_v], Stroke::new(1.0, v_col));
+                prev_u = cur_u;
+                prev_v = cur_v;
+            }
+        }
+    } else if n == 3 {
+        let (a, b, c) = (canon_poly[0], canon_poly[1], canon_poly[2]);
+        for k in 1..divisions {
+            let t = k as f64 / divisions as f64;
+            let lines = [
+                (geom::lerp(a, b, t), geom::lerp(a, c, t), u_col),
+                (geom::lerp(b, a, t), geom::lerp(b, c, t), v_col),
+                (geom::lerp(c, a, t), geom::lerp(c, b, t), u_col),
+            ];
+            for (p0, p1, col) in lines {
+                let mut prev = view.to_screen(warp.eval(p0));
+                for s in 1..=samples {
+                    let cur = view.to_screen(warp.eval(geom::lerp(p0, p1, s as f64 / samples as f64)));
+                    painter.line_segment([prev, cur], Stroke::new(1.0, col));
+                    prev = cur;
+                }
+            }
+        }
+    } else {
+        // Concentric rings + spokes from centroid for arbitrary N-gons
+        let center = geom::interior_point(canon_poly);
+        for k in 1..divisions {
+            let frac = k as f64 / divisions as f64;
+            for i in 0..n {
+                let a = geom::lerp(center, canon_poly[i], frac);
+                let b = geom::lerp(center, canon_poly[(i + 1) % n], frac);
+                let mut prev = view.to_screen(warp.eval(a));
+                for s in 1..=12 {
+                    let cur = view.to_screen(warp.eval(geom::lerp(a, b, s as f64 / 12.0)));
+                    painter.line_segment([prev, cur], Stroke::new(1.0, u_col));
+                    prev = cur;
+                }
+            }
+        }
+        for i in 0..n {
+            let p1 = canon_poly[i];
+            let mut prev = view.to_screen(warp.eval(center));
+            for s in 1..=16 {
+                let cur = view.to_screen(warp.eval(geom::lerp(center, p1, s as f64 / 16.0)));
+                painter.line_segment([prev, cur], Stroke::new(1.0, v_col));
+                prev = cur;
+            }
+        }
+    }
+}
+
+/// Draw a child face's own interior warp grid (e.g. `swirl`, `pinch`, `wave`) so the user sees
+/// how the interior warp bends space while keeping the child boundary completely flush!
+fn draw_child_warp_subgrid(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    child_canon: &[[f64; 2]],
+    child_warp: &WarpChain,
+    divisions: usize,
+    selected: bool,
+    high_contrast: bool,
+) {
+    let n = child_canon.len();
+    if n < 3 || divisions < 2 {
+        return;
+    }
+    let alpha = if selected { 175 } else if high_contrast { 130 } else { 105 };
+    let stroke = Stroke::new(
+        if selected { 1.3 } else { 1.0 },
+        Color32::from_rgba_unmultiplied(255, 165, 90, alpha),
+    );
+    let samples = 24usize;
+    if n == 4 {
+        let (p00, p10, p11, p01) = (child_canon[0], child_canon[1], child_canon[2], child_canon[3]);
+        let eval_uv = |u: f64, v: f64| -> Pos2 {
+            let u1 = 1.0 - u;
+            let v1 = 1.0 - v;
+            let local = [
+                u1 * v1 * p00[0] + u * v1 * p10[0] + u * v * p11[0] + u1 * v * p01[0],
+                u1 * v1 * p00[1] + u * v1 * p10[1] + u * v * p11[1] + u1 * v * p01[1],
+            ];
+            view.to_screen(child_warp.eval(local))
+        };
+        for k in 1..divisions {
+            let t = k as f64 / divisions as f64;
+            let mut prev_u = eval_uv(t, 0.0);
+            let mut prev_v = eval_uv(0.0, t);
+            for s in 1..=samples {
+                let q = s as f64 / samples as f64;
+                let cur_u = eval_uv(t, q);
+                let cur_v = eval_uv(q, t);
+                painter.line_segment([prev_u, cur_u], stroke);
+                painter.line_segment([prev_v, cur_v], stroke);
+                prev_u = cur_u;
+                prev_v = cur_v;
+            }
+        }
+    } else {
+        let center = geom::interior_point(child_canon);
+        for k in 1..divisions {
+            let frac = k as f64 / divisions as f64;
+            for i in 0..n {
+                let a = geom::lerp(center, child_canon[i], frac);
+                let b = geom::lerp(center, child_canon[(i + 1) % n], frac);
+                let mut prev = view.to_screen(child_warp.eval(a));
+                for s in 1..=10 {
+                    let cur = view.to_screen(child_warp.eval(geom::lerp(a, b, s as f64 / 10.0)));
+                    painter.line_segment([prev, cur], stroke);
+                    prev = cur;
+                }
+            }
+        }
+    }
+    // Draw a subtle vortex center marker inside the warped child
+    let c_screen = view.to_screen(child_warp.eval(geom::interior_point(child_canon)));
+    painter.circle_stroke(
+        c_screen,
+        4.5,
+        Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 185, 105, alpha)),
+    );
+}
+
+/// Draw a canonical edge (`Line`, `Arc`, or `Bezier`) mapped through `warp`.
 #[allow(clippy::too_many_arguments)]
 fn draw_curved_edge_world(
     painter: &egui::Painter,
     view: &CanvasView,
-    focus_to_world: &[f64; 6],
+    warp: &WarpChain,
     canon_a: [f64; 2],
     canon_b: [f64; 2],
     curve: &frac_lang::ast::EdgeCurve,
@@ -5572,22 +6610,11 @@ fn draw_curved_edge_world(
     dashed: bool,
     high_contrast: bool,
 ) {
-    let ce = match *curve {
-        frac_lang::ast::EdgeCurve::Line => frac_lang::api::CurveEdge::Line { a: canon_a, b: canon_b },
-        frac_lang::ast::EdgeCurve::Arc { bulge, .. } => {
-            frac_lang::api::CurveEdge::Arc { a: canon_a, b: canon_b, bulge }
-        }
-        frac_lang::ast::EdgeCurve::Bezier { c1, c2, .. } => frac_lang::api::CurveEdge::Bezier {
-            a: canon_a,
-            c1: [c1.x, c1.y],
-            c2: [c2.x, c2.y],
-            b: canon_b,
-        },
-    };
-    let pts = ce.sample_points(24);
+    let ce = ast_curve_to_warp(canon_a, canon_b, curve);
+    let pts = ce.sample_points(28);
     for w in pts.windows(2) {
-        let sa = view.to_screen(geom::apply_transform(focus_to_world, w[0]));
-        let sb = view.to_screen(geom::apply_transform(focus_to_world, w[1]));
+        let sa = view.to_screen(warp.eval(w[0]));
+        let sb = view.to_screen(warp.eval(w[1]));
         draw_contrasting_segment(painter, sa, sb, width, col, dashed, high_contrast);
     }
 }
@@ -5681,7 +6708,8 @@ fn draw_perimeter_gradient_highlight(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Fill any convex or concave polygon accurately (ear-clipping concave polygons).
+/// Fill any convex or concave polygon accurately using a SINGLE `egui::Mesh`
+/// (eliminates per-triangle AA feathering seams / spiderweb lines inside concave/curved fills!).
 fn draw_filled_poly(
     painter: &egui::Painter,
     screen_pts: &[Pos2],
@@ -5692,24 +6720,701 @@ fn draw_filled_poly(
     if screen_pts.len() < 3 {
         return;
     }
-    if geom::is_convex(world_poly) {
-        painter.add(egui::Shape::convex_polygon(screen_pts.to_vec(), fill, stroke));
-    } else {
-        let (_, indices) = triangulate_polygon(world_poly);
-        for tri in indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            if i0 < screen_pts.len() && i1 < screen_pts.len() && i2 < screen_pts.len() {
-                painter.add(egui::Shape::convex_polygon(
-                    vec![screen_pts[i0], screen_pts[i1], screen_pts[i2]],
-                    fill,
-                    Stroke::NONE,
-                ));
+    if fill.a() > 0 {
+        if geom::is_convex(world_poly) {
+            painter.add(egui::Shape::convex_polygon(screen_pts.to_vec(), fill, Stroke::NONE));
+        } else {
+            let (_, indices) = triangulate_polygon(world_poly);
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices.reserve(screen_pts.len());
+            for &p in screen_pts {
+                mesh.colored_vertex(p, fill);
+            }
+            mesh.indices.reserve(indices.len());
+            for tri in indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+                if (i0 as usize) < screen_pts.len()
+                    && (i1 as usize) < screen_pts.len()
+                    && (i2 as usize) < screen_pts.len()
+                {
+                    mesh.add_triangle(i0, i1, i2);
+                }
+            }
+            if !mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
             }
         }
-        if stroke.width > 0.0 && stroke.color.a() > 0 {
-            painter.add(egui::Shape::closed_line(screen_pts.to_vec(), stroke));
+    }
+    if stroke.width > 0.0 && stroke.color.a() > 0 {
+        painter.add(egui::Shape::closed_line(screen_pts.to_vec(), stroke));
+    }
+}
+
+/// Draw a `ShadedPreviewPoly` cleanly using its 2D parametric triangulation mesh when warped
+/// (avoiding any 1D annulus ear-clipping artifacts in Colors mode!).
+fn draw_shaded_preview_poly(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    sp: &frac_lang::api::ShadedPreviewPoly,
+    fill: Color32,
+) {
+    if let Some((ref verts, ref indices)) = sp.mesh_tris {
+        if verts.len() >= 3 && indices.len() >= 3 {
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices.reserve(verts.len());
+            for &v in verts {
+                mesh.colored_vertex(view.to_screen(v), fill);
+            }
+            mesh.indices.extend_from_slice(indices);
+            painter.add(egui::Shape::mesh(mesh));
+            return;
         }
     }
+    let pts: Vec<Pos2> = sp.polygon.iter().map(|&p| view.to_screen(p)).collect();
+    draw_filled_poly(painter, &pts, &sp.polygon, fill, Stroke::NONE);
+}
+
+/// Fill any warped tile using a 2D parametric grid mesh (`tessellate_warped_polygon`)
+/// into a single `egui::Mesh` — handles annuli, spiral rings, curved Coons quads, and swirls
+/// with exact topology and zero diagonal ear-clipping wedges!
+fn draw_warped_parametric_fill(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    canonical: &[[f64; 2]],
+    warp: &WarpChain,
+    subdiv: u32,
+    fill: Color32,
+) {
+    if canonical.len() < 3 || fill.a() == 0 {
+        return;
+    }
+    let mut tv = Vec::new();
+    let mut ti = Vec::new();
+    tessellate_warped_polygon(canonical, warp, subdiv, &mut tv, &mut ti);
+    if tv.len() < 3 || ti.len() < 3 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(tv.len());
+    for v in &tv {
+        mesh.colored_vertex(
+            view.to_screen([v.world_pos[0] as f64, v.world_pos[1] as f64]),
+            fill,
+        );
+    }
+    mesh.indices = ti;
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Fill a clean star-shaped fan from `center` to closed ring `ring_pts` as a single `egui::Mesh`.
+fn draw_fan_mesh(painter: &egui::Painter, center: Pos2, ring_pts: &[Pos2], fill: Color32) {
+    let n = ring_pts.len();
+    if n < 3 || fill.a() == 0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(n + 1);
+    mesh.colored_vertex(center, fill);
+    for &p in ring_pts {
+        mesh.colored_vertex(p, fill);
+    }
+    mesh.indices.reserve(n * 3);
+    for i in 0..n {
+        let a = 1 + i as u32;
+        let b = 1 + ((i + 1) % n) as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Sample the closed seam loop bounding the infinite peel core in warped space
+/// (`u = 1` for rightward peel `dx >= 0`, `u = 0` for leftward peel `dx < 0`, varying `v` in `[0, 1]`).
+fn sample_peel_core_ring_warped(
+    parent_poly: &[[f64; 2]],
+    shift: [f64; 2],
+    warp: &WarpChain,
+    segs: usize,
+) -> Vec<[f64; 2]> {
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &[x, y] in parent_poly {
+        min_u = min_u.min(x);
+        max_u = max_u.max(x);
+        min_v = min_v.min(y);
+        max_v = max_v.max(y);
+    }
+    let u_seam = if shift[0] >= 0.0 { max_u } else { min_u };
+    let n = segs.max(8);
+    (0..n)
+        .map(|k| {
+            let v = min_v + (max_v - min_v) * (k as f64 / n as f64);
+            warp.eval([u_seam, v])
+        })
+        .collect()
+}
+
+/// Sample the closed outer boundary loop of a peel band in warped space
+/// (`u = 0` for rightward peel `dx >= 0`, `u = 1` for leftward peel `dx < 0`).
+fn sample_peel_outer_ring_warped(
+    parent_poly: &[[f64; 2]],
+    shift: [f64; 2],
+    warp: &WarpChain,
+    segs: usize,
+) -> Vec<[f64; 2]> {
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &[x, y] in parent_poly {
+        min_u = min_u.min(x);
+        max_u = max_u.max(x);
+        min_v = min_v.min(y);
+        max_v = max_v.max(y);
+    }
+    let u_outer = if shift[0] >= 0.0 { min_u } else { max_u };
+    let n = segs.max(8);
+    (0..n)
+        .map(|k| {
+            let v = min_v + (max_v - min_v) * (k as f64 / n as f64);
+            warp.eval([u_outer, v])
+        })
+        .collect()
+}
+
+/// Render an infinite `peel (dx, dy)` child in UNWARPED mode as an endlessly tiling strip
+/// extending all the way past the visible canvas edge (defaulting to the right side of the screen!).
+/// Returns screen polygon of copy `k = 1` for selection glow.
+fn draw_unwarped_infinite_peel(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    focus_to_world: &[f64; 6],
+    parent_poly: &[[f64; 2]],
+    shift: [f64; 2],
+    selected: bool,
+    show_colors: bool,
+) -> Vec<Pos2> {
+    let shift_len = (shift[0] * shift[0] + shift[1] * shift[1]).sqrt();
+    if shift_len < 1e-6 {
+        return Vec::new();
+    }
+    // Compute how many copies `k = 1..=k_max` reach past the edge of the visible canvas!
+    let corners_world = [
+        view.to_world(view.rect.left_top()),
+        view.to_world(view.rect.right_top()),
+        view.to_world(view.rect.right_bottom()),
+        view.to_world(view.rect.left_bottom()),
+    ];
+    let inv_focus = invert_affine(focus_to_world).unwrap_or(geom::IDENTITY_TRANSFORM);
+    let c0 = geom::interior_point(parent_poly);
+    let dir = [shift[0] / shift_len, shift[1] / shift_len];
+    let mut max_proj = shift_len * 2.0;
+    for cw in corners_world {
+        let cc = geom::apply_transform(&inv_focus, cw);
+        let proj = (cc[0] - c0[0]) * dir[0] + (cc[1] - c0[1]) * dir[1];
+        if proj.is_finite() {
+            max_proj = max_proj.max(proj + shift_len);
+        }
+    }
+    let k_max = ((max_proj / shift_len).ceil() as usize).clamp(3, 48);
+
+    let mut first_pts = Vec::new();
+    for k in 1..=k_max {
+        let kf = k as f64;
+        let shifted_world: Vec<[f64; 2]> = parent_poly
+            .iter()
+            .map(|&[x, y]| geom::apply_transform(focus_to_world, [x + kf * shift[0], y + kf * shift[1]]))
+            .collect();
+        let pts: Vec<Pos2> = shifted_world.iter().map(|&p| view.to_screen(p)).collect();
+        if k == 1 {
+            first_pts = pts.clone();
+        }
+        // Smooth gentle fade across copies (still visibly continuing off the edge of the screen!)
+        let fade = 1.0 / (1.0 + 0.14 * (k - 1) as f32);
+        let base_a = if selected { 48.0 } else { 28.0 };
+        let fill = if selected {
+            Color32::from_rgba_unmultiplied(105, 225, 255, (base_a * fade).max(10.0) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(150, 120, 255, (base_a * fade).max(8.0) as u8)
+        };
+        draw_filled_poly(painter, &pts, &shifted_world, fill, Stroke::NONE);
+        let edge_a = ((if selected { 195.0 } else { 150.0 }) * fade).max(40.0) as u8;
+        let edge_col = if selected {
+            Color32::from_rgba_unmultiplied(115, 240, 255, edge_a)
+        } else {
+            Color32::from_rgba_unmultiplied(180, 155, 255, edge_a)
+        };
+        for i in 0..pts.len() {
+            draw_contrasting_segment(
+                painter,
+                pts[i],
+                pts[(i + 1) % pts.len()],
+                if k == 1 && selected { 2.0 } else { 1.1 },
+                edge_col,
+                true,
+                show_colors,
+            );
+        }
+        // Subtle "→ ∞" continuation chevrons every couple tiles
+        if k == 2 || k == 4 || k == k_max {
+            let mc = view.to_screen(geom::apply_transform(
+                focus_to_world,
+                [c0[0] + kf * shift[0], c0[1] + kf * shift[1]],
+            ));
+            if view.rect.contains(mc) {
+                let txt = if shift[0] >= 0.0 { "→ ∞" } else { "← ∞" };
+                painter.text(
+                    mc,
+                    egui::Align2::CENTER_CENTER,
+                    txt,
+                    egui::FontId::monospace(11.0),
+                    Color32::from_rgba_unmultiplied(195, 175, 255, ((150.0 * fade).max(55.0)) as u8),
+                );
+            }
+        }
+    }
+    first_pts
+}
+
+/// Draw infinite periodic wrapped copies (`v + k`, `k != 0`) of ALL partition features
+/// (faces, cuts, named vertices, and rightward infinite peels) across the visible viewport
+/// when viewing a periodic-`v` coordinate chart in UNWARPED mode!
+#[allow(clippy::too_many_arguments)]
+fn draw_unwarped_periodic_wrap_copies(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    focus_to_world: &[f64; 6],
+    parent_poly: &[[f64; 2]],
+    part_decl: &frac_lang::ast::PartitionDecl,
+    faces: &[frac_lang::api::PreviewFace],
+    all_verts: &[(String, [f64; 2], Option<VertexKind>)],
+    wrap_v_range: (i32, i32),
+    high_contrast: bool,
+) {
+    let (k_min, k_max) = wrap_v_range;
+    let to_scr = |p: [f64; 2], dv: f64| -> Pos2 {
+        view.to_screen(geom::apply_transform(focus_to_world, [p[0], p[1] + dv]))
+    };
+
+    // Subtle horizontal periodic wrap seam guides at every integer v = k
+    let x_left = view.rect.left();
+    let x_right = view.rect.right();
+    let seam_col = Color32::from_rgba_unmultiplied(120, 195, 255, 58);
+    for k in k_min..=(k_max + 1) {
+        let sy = to_scr([0.0, 0.0], k as f64).y;
+        if sy >= view.rect.top() - 20.0 && sy <= view.rect.bottom() + 20.0 {
+            draw_dashed_segment(
+                painter,
+                Pos2::new(x_left, sy),
+                Pos2::new(x_right, sy),
+                6.0,
+                6.0,
+                Stroke::new(1.0, seam_col),
+            );
+            if k == 0 || k == 1 {
+                draw_contrasting_label(
+                    painter,
+                    Pos2::new(x_left + 8.0, sy - 3.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    if k == 0 { "v = 0 (wrap seam ↕)" } else { "v = 1 ≡ 0 (wrap seam ↕)" },
+                    egui::FontId::monospace(9.5),
+                    Color32::from_rgba_unmultiplied(135, 205, 255, 175),
+                    high_contrast,
+                );
+            }
+        }
+    }
+
+    for k in k_min..=k_max {
+        if k == 0 {
+            continue;
+        }
+        let dv = k as f64;
+        let dist = k.unsigned_abs() as f32;
+        let fade = (1.0 / (1.0 + 0.25 * (dist - 1.0))).clamp(0.28, 0.72);
+
+        // 1. Periodic copies of parent tile boundary & faces
+        for face in faces {
+            if face.is_peel {
+                // Also repeat rightward infinite peel strips on every wrapped row!
+                for peel in &part_decl.peels {
+                    let shift = [peel.node.shift.node.x, peel.node.shift.node.y];
+                    let shifted_parent: Vec<[f64; 2]> =
+                        parent_poly.iter().map(|&[x, y]| [x, y + dv]).collect();
+                    draw_unwarped_infinite_peel(
+                        painter,
+                        view,
+                        focus_to_world,
+                        &shifted_parent,
+                        shift,
+                        false,
+                        high_contrast,
+                    );
+                }
+                continue;
+            }
+            let world_poly: Vec<[f64; 2]> = if !face.edge_curves.is_empty() {
+                let mut pts = Vec::new();
+                for edge in &face.edge_curves {
+                    let segs = if edge.is_straight() { 1 } else { 14 };
+                    for s in 0..segs {
+                        let p = edge.eval(s as f64 / segs as f64);
+                        pts.push(geom::apply_transform(focus_to_world, [p[0], p[1] + dv]));
+                    }
+                }
+                pts
+            } else {
+                face.polygon
+                    .iter()
+                    .map(|&p| geom::apply_transform(focus_to_world, [p[0], p[1] + dv]))
+                    .collect()
+            };
+            let scr: Vec<Pos2> = world_poly.iter().map(|&p| view.to_screen(p)).collect();
+            let base_fill = face_fill_color(face.index, false, face.matched_tile.is_none());
+            let fill = Color32::from_rgba_unmultiplied(
+                base_fill.r(),
+                base_fill.g(),
+                base_fill.b(),
+                (base_fill.a() as f32 * fade * 0.72) as u8,
+            );
+            let stroke = Stroke::new(
+                0.9,
+                Color32::from_rgba_unmultiplied(185, 200, 230, (85.0 * fade) as u8),
+            );
+            draw_filled_poly(painter, &scr, &world_poly, fill, stroke);
+        }
+
+        // 2. Periodic copies of parent outline
+        let p_scr: Vec<Pos2> = parent_poly.iter().map(|&p| to_scr(p, dv)).collect();
+        if p_scr.len() >= 3 {
+            painter.add(egui::Shape::closed_line(
+                p_scr,
+                Stroke::new(1.1, Color32::from_rgba_unmultiplied(150, 180, 225, (115.0 * fade) as u8)),
+            ));
+        }
+
+        // 3. Periodic copies of partition cuts (curved & straight)
+        let cut_col = Color32::from_rgba_unmultiplied(240, 210, 120, (135.0 * fade) as u8);
+        for cut in &part_decl.cuts {
+            let pa = all_verts.iter().find(|(n, _, _)| n == &cut.node.from.0.node).map(|(_, p, _)| *p);
+            let pb = all_verts.iter().find(|(n, _, _)| n == &cut.node.to.0.node).map(|(_, p, _)| *p);
+            if let (Some(a), Some(b)) = (pa, pb) {
+                let ce = match cut.node.curve {
+                    frac_lang::ast::EdgeCurve::Line => CurveEdge::Line { a, b },
+                    frac_lang::ast::EdgeCurve::Arc { bulge, .. } => CurveEdge::Arc { a, b, bulge },
+                    frac_lang::ast::EdgeCurve::Bezier { ref c1, ref c2, .. } => CurveEdge::Bezier {
+                        a,
+                        c1: [c1.x, c1.y],
+                        c2: [c2.x, c2.y],
+                        b,
+                    },
+                };
+                let segs = if ce.is_straight() { 1 } else { 18 };
+                let mut prev = to_scr(ce.eval(0.0), dv);
+                for s in 1..=segs {
+                    let cur = to_scr(ce.eval(s as f64 / segs as f64), dv);
+                    painter.line_segment([prev, cur], Stroke::new(1.3, cut_col));
+                    prev = cur;
+                }
+            }
+        }
+
+        // 4. Periodic copies of placed partition vertices
+        for (_, pt, kind) in all_verts {
+            if kind.is_none() {
+                continue;
+            }
+            let sp = to_scr(*pt, dv);
+            if view.rect.expand(12.0).contains(sp) {
+                painter.circle_filled(
+                    sp,
+                    3.2,
+                    Color32::from_rgba_unmultiplied(255, 200, 95, (145.0 * fade) as u8),
+                );
+            }
+        }
+    }
+}
+
+/// Draw the universal pulled-back containing boundary curve `W^{-1}(∂T)` in UNWARPED `(u, v)` space
+/// for ANY tile shape (square, triangle, pentagon, circle, curved tile) and ANY chart warp,
+/// seamlessly repeated across `wrap_v_range` when `v` wraps periodically!
+fn draw_unwarped_universal_clip_curve(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    focus_to_world: &[f64; 6],
+    curve: &[[f64; 2]],
+    wrap_v_range: (i32, i32),
+    high_contrast: bool,
+) {
+    if curve.len() < 2 {
+        return;
+    }
+    let curve_col = Color32::from_rgb(255, 195, 80);
+    let shade_col = Color32::from_rgba_unmultiplied(255, 110, 90, 28);
+    let (k_min, k_max) = wrap_v_range;
+
+    for k in k_min..=k_max {
+        let dv = k as f64;
+        let fade = if k == 0 {
+            1.0_f32
+        } else {
+            (1.0 / (1.0 + 0.2 * (k.unsigned_abs() as f32 - 1.0))).clamp(0.35, 0.8)
+        };
+        let s_col = Color32::from_rgba_unmultiplied(
+            shade_col.r(),
+            shade_col.g(),
+            shade_col.b(),
+            (shade_col.a() as f32 * fade) as u8,
+        );
+        let c_col = Color32::from_rgba_unmultiplied(
+            curve_col.r(),
+            curve_col.g(),
+            curve_col.b(),
+            (255.0 * fade) as u8,
+        );
+
+        let mut mesh = egui::Mesh::default();
+        for w in curve.windows(2) {
+            let a_cur = view.to_screen(geom::apply_transform(focus_to_world, [w[0][0], w[0][1] + dv]));
+            let b_cur = view.to_screen(geom::apply_transform(focus_to_world, [w[1][0], w[1][1] + dv]));
+            let a_left = view.to_screen(geom::apply_transform(focus_to_world, [0.0, w[0][1] + dv]));
+            let b_left = view.to_screen(geom::apply_transform(focus_to_world, [0.0, w[1][1] + dv]));
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(a_left, s_col);
+            mesh.colored_vertex(a_cur, s_col);
+            mesh.colored_vertex(b_cur, s_col);
+            mesh.colored_vertex(b_left, s_col);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+        if !mesh.indices.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
+        }
+        for w in curve.windows(2) {
+            let sa = view.to_screen(geom::apply_transform(focus_to_world, [w[0][0], w[0][1] + dv]));
+            let sb = view.to_screen(geom::apply_transform(focus_to_world, [w[1][0], w[1][1] + dv]));
+            draw_contrasting_segment(
+                painter,
+                sa,
+                sb,
+                if k == 0 { 2.2 } else { 1.6 },
+                c_col,
+                false,
+                high_contrast,
+            );
+        }
+    }
+
+    if let Some(&pt) = curve.get(curve.len() / 2) {
+        let sp = view.to_screen(geom::apply_transform(focus_to_world, pt));
+        draw_contrasting_label(
+            painter,
+            sp + Vec2::new(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            "Containing boundary ∂T (snap vertices here · outside clipped ←)",
+            egui::FontId::monospace(10.0),
+            curve_col,
+            high_contrast,
+        );
+    }
+}
+
+/// Snap a screen point into canonical coordinates, checking:
+/// 1. Pulled-back containing boundary curve `W^{-1}(∂T)` (including periodic copies `v + k`) within 14 px,
+/// 2. Nearby world-space context vertices within 10 px,
+/// 3. Standard canonical grid snap.
+/// Returns `(snapped_canon, hit_context, hit_clip_curve)`.
+#[allow(clippy::too_many_arguments)]
+fn snap_canon_with_clip_curve(
+    screen_pos: Pos2,
+    world_to_focus: &[f64; 6],
+    focus_to_world: &[f64; 6],
+    context_pts_world: &[[f64; 2]],
+    clip_curve: Option<(&[[f64; 2]], bool)>,
+    wrap_v_range: (i32, i32),
+    view: &CanvasView,
+    snap: SnapMode,
+) -> ([f64; 2], bool, bool) {
+    if let Some((curve, periodic_v)) = clip_curve {
+        if curve.len() >= 2 {
+            let (k_min, k_max) = if periodic_v { wrap_v_range } else { (0, 0) };
+            let mut best_px = 14.0_f32;
+            let mut best_canon: Option<[f64; 2]> = None;
+            for k in k_min..=k_max {
+                let dv = k as f64;
+                for w in curve.windows(2) {
+                    let a_c = [w[0][0], w[0][1] + dv];
+                    let b_c = [w[1][0], w[1][1] + dv];
+                    let sa = view.to_screen(geom::apply_transform(focus_to_world, a_c));
+                    let sb = view.to_screen(geom::apply_transform(focus_to_world, b_c));
+                    let ab = sb - sa;
+                    let len_sq = ab.length_sq();
+                    let t = if len_sq > 1e-6 {
+                        ((screen_pos - sa).dot(ab) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let proj = sa + ab * t;
+                    let d = proj.distance(screen_pos);
+                    if d < best_px {
+                        best_px = d;
+                        best_canon = Some([
+                            a_c[0] + (b_c[0] - a_c[0]) * t as f64,
+                            a_c[1] + (b_c[1] - a_c[1]) * t as f64,
+                        ]);
+                    }
+                }
+            }
+            if let Some(pt) = best_canon {
+                return (pt, false, true);
+            }
+        }
+    }
+    let (pt, hit_ctx) = snap_canon_with_context(screen_pos, world_to_focus, context_pts_world, view, snap);
+    (pt, hit_ctx, false)
+}
+
+/// Draw a warped ancestor & its surrounding warped siblings (`rel_depth = -1, -2, ...`) in Warped mode!
+fn draw_warped_ancestor_context(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    anc: &frac_lang::api::WarpedAncestorContext,
+    high_contrast: bool,
+) {
+    let dist = (-anc.rel_depth).max(1) as f32;
+    let alpha_scale = 1.0 / (0.65 + 0.55 * dist);
+    let edge_col = Color32::from_rgba_unmultiplied(150, 178, 225, (140.0 * alpha_scale) as u8);
+    let sib_col = Color32::from_rgba_unmultiplied(175, 200, 238, (115.0 * alpha_scale) as u8);
+
+    // Ancestor outer boundary
+    let n = anc.canonical.len();
+    for i in 0..n {
+        let a = anc.canonical[i];
+        let b = anc.canonical[(i + 1) % n];
+        let mut prev = view.to_screen(anc.warp.eval(a));
+        for s in 1..=20 {
+            let cur = view.to_screen(anc.warp.eval(geom::lerp(a, b, s as f64 / 20.0)));
+            draw_contrasting_segment(painter, prev, cur, 1.4, edge_col, false, high_contrast);
+            prev = cur;
+        }
+    }
+
+    // Surrounding warped siblings
+    for (_, sib_warp, sib_canon, lbl, is_peel) in &anc.siblings {
+        let sn = sib_canon.len();
+        if sn < 3 {
+            continue;
+        }
+        if *is_peel {
+            // Draw clean central seam loop for a peel sibling
+            let ring = sample_peel_core_ring_warped(&anc.canonical, [1.0, 0.0], &anc.warp, 36);
+            let pts: Vec<Pos2> = ring.iter().map(|&p| view.to_screen(p)).collect();
+            for i in 0..pts.len() {
+                draw_contrasting_segment(
+                    painter,
+                    pts[i],
+                    pts[(i + 1) % pts.len()],
+                    1.1,
+                    Color32::from_rgba_unmultiplied(180, 155, 255, (130.0 * alpha_scale) as u8),
+                    true,
+                    high_contrast,
+                );
+            }
+            continue;
+        }
+        for i in 0..sn {
+            let a = sib_canon[i];
+            let b = sib_canon[(i + 1) % sn];
+            let mut prev = view.to_screen(sib_warp.eval(a));
+            for s in 1..=16 {
+                let cur = view.to_screen(sib_warp.eval(geom::lerp(a, b, s as f64 / 16.0)));
+                draw_contrasting_segment(painter, prev, cur, 1.1, sib_col, false, high_contrast);
+                prev = cur;
+            }
+        }
+        if anc.rel_depth == -1 {
+            let sp = view.to_screen(sib_warp.eval(geom::interior_point(sib_canon)));
+            draw_contrasting_label(
+                painter,
+                sp,
+                egui::Align2::CENTER_CENTER,
+                lbl,
+                egui::FontId::monospace(9.5),
+                Color32::from_rgba_unmultiplied(195, 212, 240, (170.0 * alpha_scale) as u8),
+                high_contrast,
+            );
+        }
+    }
+}
+
+/// Accurate click / double-click hit testing across both finite curved/warped faces
+/// AND infinite `peel` children (checking the central ~square in warped mode, or any
+/// repeated peel copy off to the right in unwarped mode!).
+#[allow(clippy::too_many_arguments)]
+fn hit_test_blueprint_face<'a>(
+    faces: &'a [frac_lang::api::PreviewFace],
+    part_decl: &frac_lang::ast::PartitionDecl,
+    parent_poly: &[[f64; 2]],
+    finite_face_count: usize,
+    active_focus_warp: &WarpChain,
+    warped_active: bool,
+    wp_world: [f64; 2],
+    wp_canon: [f64; 2],
+) -> Option<&'a frac_lang::api::PreviewFace> {
+    // Test peel core first in warped mode (since it sits strictly inside the annular band!)
+    if warped_active {
+        for f in faces.iter().filter(|f| f.is_peel) {
+            let peel_idx = (f.index as usize).saturating_sub(finite_face_count);
+            let shift = part_decl
+                .peels
+                .get(peel_idx)
+                .map(|p| [p.node.shift.node.x, p.node.shift.node.y])
+                .unwrap_or([1.0, 0.0]);
+            let ring = sample_peel_core_ring_warped(parent_poly, shift, active_focus_warp, 40);
+            if point_in_poly_2d(wp_world, &ring) {
+                return Some(f);
+            }
+        }
+    }
+    for f in faces {
+        if f.is_peel {
+            let peel_idx = (f.index as usize).saturating_sub(finite_face_count);
+            let shift = part_decl
+                .peels
+                .get(peel_idx)
+                .map(|p| [p.node.shift.node.x, p.node.shift.node.y])
+                .unwrap_or([1.0, 0.0]);
+            for k in 1..=48 {
+                let kf = k as f64;
+                let shifted: Vec<[f64; 2]> = parent_poly
+                    .iter()
+                    .map(|&[x, y]| [x + kf * shift[0], y + kf * shift[1]])
+                    .collect();
+                if point_in_poly_2d(wp_canon, &shifted) {
+                    return Some(f);
+                }
+            }
+            continue;
+        }
+        if warped_active && !part_decl.peels.is_empty() && finite_face_count == 1 {
+            // Annular band: inside outer ring and outside inner core (core was already tested above!)
+            let shift = [part_decl.peels[0].node.shift.node.x, part_decl.peels[0].node.shift.node.y];
+            let outer = sample_peel_outer_ring_warped(parent_poly, shift, active_focus_warp, 40);
+            if point_in_poly_2d(wp_world, &outer) {
+                return Some(f);
+            }
+        } else if warped_active || !f.edge_curves.is_empty() {
+            let poly = sample_face_boundary_warped(f, active_focus_warp, 12);
+            if point_in_poly_2d(wp_world, &poly) {
+                return Some(f);
+            }
+        } else if point_in_poly_2d(wp_canon, &f.polygon) {
+            return Some(f);
+        }
+    }
+    None
 }
 
 /// Draw crisp diagonal hatching strictly clipped inside `screen_pts` (marks leaf / unruled tiles).

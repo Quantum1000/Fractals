@@ -65,6 +65,13 @@ pub enum Item {
 // Tile declarations
 // ---------------------------------------------------------------------------
 
+/// Circular tile declaration (`circle [(cx, cy)] [radius r]`) inside `tile { ... }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileCircle {
+    pub center: Point,
+    pub radius: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct TileDecl {
     pub name: TileRef,
@@ -75,6 +82,8 @@ pub struct TileDecl {
     pub canonical_exprs: Vec<Option<GeomPoint>>,
     /// Optional curved boundary edge overrides (`edge <i> arc <bulge>` / `bezier <c1> <c2>`).
     pub edge_curves: Vec<Spanned<TileEdgeCurve>>,
+    /// Optional exact circular tile boundary (`circle (cx, cy) radius r`).
+    pub circle: Option<Spanned<TileCircle>>,
     /// Optional intrinsic warp attached to this tile type (`warp <kind>(...)`).
     pub warp: Option<Spanned<WarpCall>>,
     /// If absent at parse time, the normalizer fills it in.
@@ -140,6 +149,19 @@ pub struct PartitionDecl {
     pub cuts: Vec<Spanned<Cut>>,
     /// Optional author-assigned names for normalizer-assigned child indices.
     pub child_names: Vec<Spanned<ChildName>>,
+    /// Optional self-similar infinite-space peel remainders (`peel (dx, dy) [as name] [: tile]`).
+    /// Each peel appends a shifted child slot (`u' = u + dx, v' = v + dy`), letting finite
+    /// partitions tile infinite strip/spiral/bipolar domains cleanly with zero center hole.
+    pub peels: Vec<Spanned<PeelDecl>>,
+}
+
+/// Self-similar shifted remainder child for partitioning infinite warped domains:
+/// `peel (dx, dy) [as name] [: tile]`.
+#[derive(Clone, Debug)]
+pub struct PeelDecl {
+    pub shift: Spanned<Point>,
+    pub name: Option<ChildNameRef>,
+    pub tile: Option<TileRef>,
 }
 
 #[derive(Clone, Debug)]

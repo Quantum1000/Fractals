@@ -12,8 +12,8 @@ use eframe::egui_wgpu;
 use wgpu::util::DeviceExt;
 
 use frac_lang::api::{
-    CompiledProgram, EvalViewport, FastEvalConfig, RenderBatches, SizeMetric, SlotVal,
-    TileInstance, WarpedVertex,
+    eval_root_warp_op, CompiledProgram, EvalViewport, FastEvalConfig, RenderBatches, SizeMetric,
+    SlotVal, TileInstance, WarpOp, WarpedVertex,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use frac_lang::api::{evaluate_task_streaming, expand_seed_tasks, EvalScratch};
@@ -61,13 +61,13 @@ fn pack_instances_compact<'a>(
 }
 
 /// Byte stride of a compact GPU warped vertex for `used_channel_vec4s` (`0..=4`):
-/// `world_pos (8 B) + local_uv (8 B) + used_channel_vec4s * 16 B` = 16 / 32 / 48 / 64 / 80 bytes.
+/// `world_pos (8 B) + local_uv (8 B) + outward_dir (8 B) + used_channel_vec4s * 16 B` = 24 / 40 / 56 / 72 / 88 bytes.
 #[inline]
 pub fn warped_vertex_stride_bytes(used_channel_vec4s: usize) -> usize {
-    16 + 16 * used_channel_vec4s.min(4)
+    24 + 16 * used_channel_vec4s.min(4)
 }
 
-/// Pack `verts` into tight `4 + 4 * used_channel_vec4s` f32s per vertex using `scratch`.
+/// Pack `verts` into tight `6 + 4 * used_channel_vec4s` f32s per vertex using `scratch`.
 fn pack_warped_vertices_compact<'a>(
     verts: &[WarpedVertex],
     used_channel_vec4s: usize,
@@ -75,12 +75,13 @@ fn pack_warped_vertices_compact<'a>(
 ) -> &'a [u8] {
     let ch_vec4s = used_channel_vec4s.min(4);
     let ch_floats = ch_vec4s * 4;
-    let floats_per_v = 4 + ch_floats;
+    let floats_per_v = 6 + ch_floats;
     scratch.clear();
     scratch.reserve(verts.len() * floats_per_v);
     for v in verts {
         scratch.extend_from_slice(&v.world_pos);
         scratch.extend_from_slice(&v.local_uv);
+        scratch.extend_from_slice(&v.outward_dir);
         if ch_floats > 0 {
             scratch.extend_from_slice(&v.channels[..ch_floats]);
         }
@@ -101,6 +102,560 @@ struct TileGpuMesh {
     chunks: Vec<InstanceChunk>,
 }
 
+/// Specification for 2-pass GPU Inverse-Pullback rendering (`W_root^{-1}(world_xy) -> (u, v)`).
+///
+/// Pass 1 renders the fractal cleanly in flat rectilinear `(u, v)` coordinates into a high-res
+/// GPU texture (`pullback_tex`); Pass 2 evaluates the exact analytical inverse warp per pixel
+/// with 4-tap RGSS supersampling and universal containing-shape clipping (`inside_clip`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PullbackSpec {
+    /// 1 = LogPolar (universally clipped to any tile shape), 3 = PerimeterSpiral (square), 4 = Polar, 5 = Bipolar
+    pub mode: u32,
+    pub params0: [f32; 4],
+    pub params1: [f32; 4],
+    /// Rectilinear `(u, v)` bounds rendered into `pullback_tex`: `[u_min, v_min, u_max, v_max]`.
+    pub uv_bounds: [f32; 4],
+    /// `[u_dom_min, u_dom_max, wrap_v (1.0 if periodic [0,1]), clamp_u_hi (1.0 if infinite peel)]`.
+    pub domain_info: [f32; 4],
+    /// Optional split point `u_split` between outer high-density Band 0 (`[u_min, u_split]`)
+    /// and inner Band 1 (`[u_split, u_max]`) in the 4096×4096 pullback texture.
+    pub band_split_u: Option<f32>,
+    /// Universal containing-shape clip `∂T`: `[vert_count, is_circle, circle_cx, circle_cy]`.
+    pub clip_info: [f32; 4],
+    /// `[circle_r, clip_enabled (1.0 if active), 0.0, 0.0]`.
+    pub clip_extra: [f32; 4],
+    /// Up to 64 boundary vertices packed 2 per `vec4<f32>` (`(x0, y0, x1, y1)`).
+    pub clip_verts: [[f32; 4]; 32],
+}
+
+impl PullbackSpec {
+    /// Inspect `prog` and `uniforms` to build an exact GPU Inverse-Pullback spec covering
+    /// `visible_world` (`[min_x, min_y, max_x, max_y]`) at `ppw` pixels/world, if supported.
+    pub fn from_program(
+        prog: &CompiledProgram,
+        uniforms: &[SlotVal],
+        visible_world: [f64; 4],
+        ppw: f64,
+    ) -> Option<Self> {
+        let root_tile = &prog.tiles[prog.root_tile as usize];
+        if root_tile.warp.is_some() {
+            return None;
+        }
+        let op = eval_root_warp_op(prog, uniforms)?;
+        let has_pos_peel = root_tile.peel_shifts.iter().any(|&[du, _]| du > 0.25);
+        let has_neg_peel = root_tile.peel_shifts.iter().any(|&[du, _]| du < -0.25);
+
+        let (mode, params0, params1, domain_info, growth_abs, center_pt, is_periodic_v) = match op {
+            WarpOp::LogPolar {
+                turns,
+                growth,
+                strip_angle,
+                radial_offset,
+                angle_offset,
+                origin,
+            } => {
+                if growth.abs() < 1e-6 || strip_angle.abs() < 1e-6 {
+                    return None;
+                }
+                let inward_pos = growth < 0.0;
+                let infinite_inward = if inward_pos { has_pos_peel } else { has_neg_peel };
+                let (u_dom_min, u_dom_max, clamp_hi) = if inward_pos {
+                    (0.0_f32, 1.0_f32, if infinite_inward { 1.0_f32 } else { 0.0_f32 })
+                } else {
+                    (if infinite_inward { -1e6_f32 } else { 0.0_f32 }, 1.0_f32, 0.0_f32)
+                };
+                let periodic = (strip_angle.abs() - std::f64::consts::TAU).abs() < 1e-3;
+                (
+                    1u32,
+                    [turns as f32, growth as f32, angle_offset as f32, radial_offset as f32],
+                    [origin[0] as f32, origin[1] as f32, strip_angle as f32, 0.0],
+                    [u_dom_min, u_dom_max, if periodic { 1.0 } else { 0.0 }, clamp_hi],
+                    growth.abs(),
+                    Some(origin),
+                    periodic,
+                )
+            }
+            WarpOp::PerimeterSpiral {
+                ref edges,
+                center,
+                mean_radius,
+                turns,
+                growth,
+                core_roundness,
+                angle_offset,
+                ..
+            } => {
+                // Fast exact square inverse when perimeter is the standard axis-aligned 4-edge square
+                if edges.len() != 4 || !edges.iter().all(|e| e.is_straight()) {
+                    return None;
+                }
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for e in edges {
+                    let a = e.start();
+                    min_x = min_x.min(a[0]);
+                    min_y = min_y.min(a[1]);
+                    max_x = max_x.max(a[0]);
+                    max_y = max_y.max(a[1]);
+                }
+                let hx = 0.5 * (max_x - min_x);
+                let hy = 0.5 * (max_y - min_y);
+                if (hx - hy).abs() > 1e-4
+                    || hx < 1e-4
+                    || (center[0] - 0.5 * (min_x + max_x)).abs() > 1e-4
+                    || (center[1] - 0.5 * (min_y + max_y)).abs() > 1e-4
+                {
+                    return None;
+                }
+                let g = growth.abs().max(0.05);
+                let clamp_hi = if has_pos_peel { 1.0_f32 } else { 0.0_f32 };
+                (
+                    3u32,
+                    [turns as f32, g as f32, angle_offset as f32, core_roundness as f32],
+                    [center[0] as f32, center[1] as f32, hx as f32, mean_radius as f32],
+                    [0.0, 1.0, 1.0, clamp_hi],
+                    g,
+                    Some(center),
+                    true,
+                )
+            }
+            WarpOp::Polar { r0, r1, a0, a1, origin } => {
+                if (r1 - r0).abs() < 1e-6 || (a1 - a0).abs() < 1e-6 {
+                    return None;
+                }
+                let periodic = ((a1 - a0).abs() - std::f64::consts::TAU).abs() < 1e-3;
+                (
+                    4u32,
+                    [r0 as f32, r1 as f32, a0 as f32, a1 as f32],
+                    [origin[0] as f32, origin[1] as f32, 0.0, 0.0],
+                    [0.0, 1.0, if periodic { 1.0 } else { 0.0 }, 0.0],
+                    1.0,
+                    Some(origin),
+                    periodic,
+                )
+            }
+            WarpOp::Bipolar { focus, scale_u, scale_v, twist, origin } => {
+                if focus.abs() < 1e-6 || scale_u.abs() < 1e-6 || scale_v.abs() < 1e-6 {
+                    return None;
+                }
+                let u_lo = if has_neg_peel { -6.0_f32 } else { 0.0_f32 };
+                let u_hi = if has_pos_peel { 7.0_f32 } else { 1.0_f32 };
+                (
+                    5u32,
+                    [focus as f32, scale_u as f32, scale_v as f32, twist as f32],
+                    [origin[0] as f32, origin[1] as f32, 0.0, 0.0],
+                    [u_lo, u_hi, 0.0, 0.0],
+                    1.0,
+                    None,
+                    false,
+                )
+            }
+            _ => return None,
+        };
+
+        // Compute tight rectilinear (u, v) bounds to render into Pass 1's texture!
+        let (u_min, u_max, v_min, v_max) = match mode {
+            1 | 3 => {
+                let c = center_pt.unwrap_or([0.0, 0.0]);
+                let [vx0, vy0, vx1, vy1] = visible_world;
+                let center_in_view = c[0] >= vx0 && c[0] <= vx1 && c[1] >= vy0 && c[1] <= vy1;
+                // Find min & max distance from center across the visible world rectangle
+                let mut r_min = if center_in_view { 0.0_f64 } else { f64::INFINITY };
+                let mut r_max = 0.0_f64;
+                let corners = [[vx0, vy0], [vx1, vy0], [vx1, vy1], [vx0, vy1]];
+                for &[x, y] in &corners {
+                    let d = ((x - c[0]).powi(2) + (y - c[1]).powi(2)).sqrt();
+                    r_max = r_max.max(d);
+                    r_min = r_min.min(d);
+                }
+                // Closest point on visible rect to center
+                let clx = c[0].clamp(vx0, vx1);
+                let cly = c[1].clamp(vy0, vy1);
+                r_min = r_min.min(((clx - c[0]).powi(2) + (cly - c[1]).powi(2)).sqrt());
+
+                let r_outer = match mode {
+                    3 => (params1[2] as f64) * std::f64::consts::SQRT_2,
+                    _ => {
+                        if params0[1] < 0.0 {
+                            (params0[3] as f64).exp()
+                        } else {
+                            ((params0[3] + params0[1]) as f64).exp()
+                        }
+                    }
+                };
+                let r_pixel_floor = (0.45 / ppw.max(1.0)).max(1e-5);
+                let eff_r_min = r_min.max(r_pixel_floor);
+                let eff_r_max = r_max.min(r_outer).max(eff_r_min * 1.05);
+
+                let (mut u0, mut u1) = if mode == 1 && params0[1] > 0.0 {
+                    // Outward +u LogPolar
+                    let ro = params0[3] as f64;
+                    let g = params0[1] as f64;
+                    ((eff_r_min.ln() - ro) / g, (eff_r_max.ln() - ro) / g)
+                } else {
+                    // Inward +u spiral (u = 0 at r_outer, u -> +inf at center)
+                    let u_outer = (-(eff_r_max / r_outer).ln() / growth_abs).max(0.0);
+                    let u_inner = (-(eff_r_min / r_outer).ln() / growth_abs).max(u_outer + 0.25);
+                    (u_outer, u_inner)
+                };
+
+                if domain_info[3] > 0.5 {
+                    // Infinite inward peel: cap span cleanly while reaching sub-pixel center
+                    u0 = (u0 - 0.1).max(0.0);
+                    u1 = (u1 + 0.5).min(u0 + 18.0).max(u0 + 1.0);
+                } else {
+                    u0 = u0.max(domain_info[0] as f64).min(domain_info[1] as f64 - 0.05);
+                    u1 = u1.min(domain_info[1] as f64).max(u0 + 0.05);
+                }
+                (u0 as f32, u1 as f32, 0.0_f32, 1.0_f32)
+            }
+            4 => (0.0_f32, 1.0_f32, 0.0_f32, 1.0_f32),
+            5 => (domain_info[0], domain_info[1], 0.0_f32, 1.0_f32),
+            _ => (0.0_f32, 1.0_f32, 0.0_f32, 1.0_f32),
+        };
+
+        let mut dom = domain_info;
+        if !is_periodic_v {
+            dom[2] = 0.0;
+        }
+        // Enable 2-band screen-density-matched radial packing for exponential spirals spanning > 2.2 u-units:
+        // Band 0 (left 2048px) holds the outer high-area rings at >1.5x 1080p native density;
+        // Band 1 (right 2048px) holds all inner rings down to exact center!
+        let band_split_u = if (mode == 1 || mode == 3) && (u_max - u_min) > 2.2 {
+            let b0_span = (1.5 / growth_abs.max(0.4)).clamp(0.9, ((u_max - u_min) as f64) * 0.45);
+            Some(u_min + b0_span as f32)
+        } else {
+            None
+        };
+        // Pack universal containing-shape clip `∂T` (circle or up to 64-vertex polygon loop)
+        let mut clip_info = [0.0f32; 4];
+        let mut clip_extra = [0.0f32; 4];
+        let mut clip_verts = [[0.0f32; 4]; 32];
+        if let Some(clip) = prog.root_clip_shape(uniforms) {
+            match clip {
+                frac_lang::api::ClipShape::Circle { center, radius } => {
+                    clip_info = [0.0, 1.0, center[0] as f32, center[1] as f32];
+                    clip_extra = [radius as f32, 1.0, 0.0, 0.0];
+                }
+                frac_lang::api::ClipShape::Polygon(poly) => {
+                    let pts: Vec<[f64; 2]> = if poly.len() <= 64 {
+                        poly
+                    } else {
+                        frac_lang::api::ClipShape::Polygon(poly).sample_boundary(64)
+                    };
+                    let n = pts.len().min(64);
+                    clip_info = [n as f32, 0.0, 0.0, 0.0];
+                    clip_extra = [0.0, 1.0, 0.0, 0.0];
+                    for i in 0..n {
+                        let slot = i / 2;
+                        if i % 2 == 0 {
+                            clip_verts[slot][0] = pts[i][0] as f32;
+                            clip_verts[slot][1] = pts[i][1] as f32;
+                        } else {
+                            clip_verts[slot][2] = pts[i][0] as f32;
+                            clip_verts[slot][3] = pts[i][1] as f32;
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            mode,
+            params0,
+            params1,
+            uv_bounds: [u_min, v_min, u_max, v_max],
+            domain_info: dom,
+            band_split_u,
+            clip_info,
+            clip_extra,
+            clip_verts,
+        })
+    }
+
+    /// Build the GPU `band_info` vec4 (`[u_split, margin_tx, 0.0, enabled]`) for `tex_size`.
+    pub fn gpu_band_info(&self, tex_size: u32) -> [f32; 4] {
+        if let Some(u_split) = self.band_split_u {
+            let margin_tx = 4.0 / (tex_size.max(64) as f32);
+            [u_split, margin_tx, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        }
+    }
+
+    /// Rectilinear `(u, v)` `EvalViewport` corresponding to `self.uv_bounds` (with small safety margin).
+    pub fn eval_viewport(&self) -> EvalViewport {
+        let pad_u = ((self.uv_bounds[2] - self.uv_bounds[0]) as f64) * 0.02 + 0.02;
+        let pad_v = ((self.uv_bounds[3] - self.uv_bounds[1]) as f64) * 0.02 + 0.02;
+        EvalViewport {
+            min_x: self.uv_bounds[0] as f64 - pad_u,
+            min_y: self.uv_bounds[1] as f64 - pad_v,
+            max_x: self.uv_bounds[2] as f64 + pad_u,
+            max_y: self.uv_bounds[3] as f64 + pad_v,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PullbackUniforms {
+    view_xform: [f32; 4],
+    px_info: [f32; 4],
+    params0: [f32; 4],
+    params1: [f32; 4],
+    uv_bounds: [f32; 4],
+    domain_info: [f32; 4],
+    band_info: [f32; 4],
+    clip_info: [f32; 4],
+    clip_extra: [f32; 4],
+    clip_verts: [[f32; 4]; 32],
+}
+
+const PULLBACK_WGSL: &str = r#"
+struct PullbackUniforms {
+    view_xform: vec4<f32>,
+    px_info: vec4<f32>,
+    params0: vec4<f32>,
+    params1: vec4<f32>,
+    uv_bounds: vec4<f32>,
+    domain_info: vec4<f32>,
+    band_info: vec4<f32>,
+    clip_info: vec4<f32>,
+    clip_extra: vec4<f32>,
+    clip_verts: array<vec4<f32>, 32>,
+};
+
+@group(0) @binding(0) var<uniform> pb: PullbackUniforms;
+@group(0) @binding(1) var pb_tex: texture_2d<f32>;
+@group(0) @binding(2) var pb_samp: sampler;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var verts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    let p = verts[vid];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+const TAU: f32 = 6.28318530718;
+const SQRT_2: f32 = 1.41421356237;
+
+fn invert_root(p: vec2<f32>) -> vec3<f32> {
+    let mode = i32(pb.px_info.z + 0.5);
+    if (mode == 1) {
+        // LogPolar
+        let turns = pb.params0.x;
+        let growth = pb.params0.y;
+        let angle_offset = pb.params0.z;
+        let radial_offset = pb.params0.w;
+        let d = p - pb.params1.xy;
+        let strip_angle = pb.params1.z;
+        let r = max(length(d), 1e-6);
+        let u = (log(r) - radial_offset) / growth;
+        let ang = atan2(d.y, d.x);
+        let v_raw = (ang - angle_offset - TAU * turns * u) / strip_angle;
+        let v = v_raw - floor(v_raw);
+        let ok = u >= pb.domain_info.x && (pb.domain_info.w > 0.5 || u <= pb.domain_info.y);
+        return vec3<f32>(u, v, select(0.0, 1.0, ok));
+    } else if (mode == 3) {
+        // PerimeterSpiral on axis-aligned square [cx±h] x [cy±h]
+        let turns = pb.params0.x;
+        let growth = pb.params0.y;
+        let angle_offset = pb.params0.z;
+        let cr = pb.params0.w;
+        let d = p - pb.params1.xy;
+        let h = pb.params1.z;
+        let mean_r = pb.params1.w;
+        let ax = abs(d.x);
+        let ay = abs(d.y);
+        let in_sq = ax <= h && ay <= h;
+        let r = max(length(d), 1e-6);
+        let m = max(max(ax, ay), 1e-6);
+        let r_perim = r * (h / m);
+        let a = cr * (r_perim - mean_r);
+        let b = r_perim * (1.0 - cr) + mean_r * cr;
+        var s = r / max(b, 1e-6);
+        if (abs(a) > 1e-5) {
+            s = (-b + sqrt(max(b * b + 4.0 * a * r, 0.0))) / (2.0 * a);
+        }
+        let u = -log(max(s, 1e-6)) / growth;
+        let q = d * (h / m);
+        var v_perim = 0.0;
+        let inv8h = 1.0 / (8.0 * h);
+        if (ay >= ax && q.y < 0.0) {
+            v_perim = (q.x + h) * inv8h;
+        } else if (ax >= ay && q.x > 0.0) {
+            v_perim = 0.25 + (q.y + h) * inv8h;
+        } else if (ay >= ax && q.y >= 0.0) {
+            v_perim = 0.5 + (h - q.x) * inv8h;
+        } else {
+            v_perim = 0.75 + (h - q.y) * inv8h;
+        }
+        let v_raw = v_perim - turns * u - angle_offset / TAU;
+        let v = v_raw - floor(v_raw);
+        let ok = in_sq && u >= pb.domain_info.x && (pb.domain_info.w > 0.5 || u <= pb.domain_info.y);
+        return vec3<f32>(u, v, select(0.0, 1.0, ok));
+    } else if (mode == 4) {
+        // Polar
+        let r0 = pb.params0.x;
+        let r1 = pb.params0.y;
+        let a0 = pb.params0.z;
+        let a1 = pb.params0.w;
+        let d = p - pb.params1.xy;
+        let r = length(d);
+        let u = (r - r0) / (r1 - r0);
+        let ang = atan2(d.y, d.x);
+        var da = ang - a0;
+        da = da - floor(da / TAU) * TAU;
+        let v = da / (a1 - a0);
+        let ok = u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
+        return vec3<f32>(u, v, select(0.0, 1.0, ok));
+    } else {
+        // Bipolar: w = atanh((p - origin) / focus) * exp(-i * twist)
+        let focus = pb.params0.x;
+        let su = pb.params0.y;
+        let sv = pb.params0.z;
+        let twist = pb.params0.w;
+        let z = (p - pb.params1.xy) / focus;
+        let num = vec2<f32>(1.0 + z.x, z.y);
+        let den = vec2<f32>(1.0 - z.x, -z.y);
+        let d2 = max(den.x * den.x + den.y * den.y, 1e-12);
+        let q = vec2<f32>((num.x * den.x + num.y * den.y) / d2, (num.y * den.x - num.x * den.y) / d2);
+        let w = vec2<f32>(0.5 * log(max(length(q), 1e-6)), 0.5 * atan2(q.y, q.x));
+        let ct = cos(-twist);
+        let st = sin(-twist);
+        let du = w.x * ct - w.y * st;
+        let dv = w.x * st + w.y * ct;
+        let u = du / su + 0.5;
+        let v = dv / sv + 0.5;
+        let ok = u >= pb.domain_info.x && u <= pb.domain_info.y && v >= 0.0 && v <= 1.0;
+        return vec3<f32>(u, v, select(0.0, 1.0, ok));
+    }
+}
+
+fn get_clip_vert(idx: u32) -> vec2<f32> {
+    let slot = pb.clip_verts[idx >> 1u];
+    if ((idx & 1u) == 0u) {
+        return slot.xy;
+    }
+    return slot.zw;
+}
+
+fn inside_clip(p: vec2<f32>) -> bool {
+    if (pb.clip_extra.y < 0.5) {
+        return true;
+    }
+    if (pb.clip_info.y > 0.5) {
+        return length(p - pb.clip_info.zw) <= pb.clip_extra.x + 1e-6;
+    }
+    let n = u32(pb.clip_info.x + 0.5);
+    if (n < 3u) {
+        return true;
+    }
+    var inside = false;
+    var j = n - 1u;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let vi = get_clip_vert(i);
+        let vj = get_clip_vert(j);
+        let cond = (vi.y > p.y) != (vj.y > p.y);
+        if (cond) {
+            let x_int = (vj.x - vi.x) * (p.y - vi.y) / (vj.y - vi.y) + vi.x;
+            if (p.x < x_int) {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    return inside;
+}
+
+fn sample_one(ndc_pt: vec2<f32>) -> vec4<f32> {
+    let world = (ndc_pt - pb.view_xform.zw) / pb.view_xform.xy;
+    if (!inside_clip(world)) {
+        let bg_a = select(1.0, 0.0, pb.px_info.w > 0.5);
+        return vec4<f32>(0.0, 0.0, 0.0, bg_a);
+    }
+    let res = invert_root(world);
+    if (res.z < 0.5) {
+        let bg_a = select(1.0, 0.0, pb.px_info.w > 0.5);
+        return vec4<f32>(0.0, 0.0, 0.0, bg_a);
+    }
+    let u_span = max(pb.uv_bounds.z - pb.uv_bounds.x, 1e-6);
+    let v_span = max(pb.uv_bounds.w - pb.uv_bounds.y, 1e-6);
+    var tx: f32;
+    if (pb.band_info.w > 0.5) {
+        let u_split = pb.band_info.x;
+        let margin = pb.band_info.y;
+        let half_usable = 0.5 - 2.0 * margin;
+        if (res.x <= u_split) {
+            let f = clamp((res.x - pb.uv_bounds.x) / max(u_split - pb.uv_bounds.x, 1e-6), 0.0, 1.0);
+            tx = margin + f * half_usable;
+        } else {
+            let f = clamp((res.x - u_split) / max(pb.uv_bounds.z - u_split, 1e-6), 0.0, 1.0);
+            tx = 0.5 + margin + f * half_usable;
+        }
+    } else {
+        tx = clamp((res.x - pb.uv_bounds.x) / u_span, 0.0, 1.0);
+    }
+    let ty = (res.y - pb.uv_bounds.y) / v_span;
+    let ty_final = select(clamp(ty, 0.0, 1.0), ty, pb.domain_info.z > 0.5);
+    return textureSampleLevel(pb_tex, pb_samp, vec2<f32>(tx, ty_final), 0.0);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (pb.px_info.w > 0.5) {
+        // Strict 1-tap unfiltered audit mode: never masks 1px cracks!
+        return sample_one(in.ndc);
+    }
+    // 4-tap Rotated Grid Supersampling (RGSS) for razor-sharp, gap-free curves & corners
+    let px_ndc = 2.0 / max(pb.px_info.xy, vec2<f32>(1.0, 1.0));
+    let c0 = sample_one(in.ndc + vec2<f32>( 0.375,  0.125) * px_ndc);
+    let c1 = sample_one(in.ndc + vec2<f32>(-0.125,  0.375) * px_ndc);
+    let c2 = sample_one(in.ndc + vec2<f32>(-0.375, -0.125) * px_ndc);
+    let c3 = sample_one(in.ndc + vec2<f32>( 0.125, -0.375) * px_ndc);
+    return 0.25 * (c0 + c1 + c2 + c3);
+}
+"#;
+
+struct PullbackGpuState {
+    pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    tex_size: u32,
+    tex: wgpu::Texture,
+    tex_view: wgpu::TextureView,
+    bg_repeat_v: wgpu::BindGroup,
+    bg_clamp_v: wgpu::BindGroup,
+    bg_repeat_v_nearest: wgpu::BindGroup,
+    bg_clamp_v_nearest: wgpu::BindGroup,
+    /// Cache key for Pass 1 so pan/zoom within the same `(u, v)` window skips Pass 1!
+    cached_program_id: u64,
+    cached_batches_id: u64,
+    cached_uv_bounds: [f32; 4],
+    cached_gpu_params: Vec<[f32; 4]>,
+}
+
+struct WarpedMeshChunk {
+    vb: wgpu::Buffer,
+    vb_cap: usize,
+    ib: wgpu::Buffer,
+    ib_cap: usize,
+    index_count: u32,
+}
+
 /// Persistent GPU resources stored inside `egui_wgpu::CallbackResources`.
 pub struct FracGpuResources {
     target_format: wgpu::TextureFormat,
@@ -110,15 +665,17 @@ pub struct FracGpuResources {
     warped_pipeline: Option<wgpu::RenderPipeline>,
     bind_group: Option<wgpu::BindGroup>,
     uniform_buf: Option<wgpu::Buffer>,
+    bind_group_band1: Option<wgpu::BindGroup>,
+    uniform_buf_band1: Option<wgpu::Buffer>,
     param_vec4_count: usize,
     used_channel_vec4s: usize,
     tile_meshes: Vec<TileGpuMesh>,
-    warped_vb: Option<wgpu::Buffer>,
-    warped_vb_cap: usize,
-    warped_ib: Option<wgpu::Buffer>,
-    warped_ib_cap: usize,
-    warped_index_count: u32,
+    warped_chunks: Vec<WarpedMeshChunk>,
     pack_scratch: Vec<f32>,
+    idx_scratch: Vec<u32>,
+    pullback: Option<PullbackGpuState>,
+    active_pullback_wrap_v: bool,
+    active_use_pullback: bool,
 }
 
 impl FracGpuResources {
@@ -131,16 +688,223 @@ impl FracGpuResources {
             warped_pipeline: None,
             bind_group: None,
             uniform_buf: None,
+            bind_group_band1: None,
+            uniform_buf_band1: None,
             param_vec4_count: 1,
             used_channel_vec4s: 4,
             tile_meshes: Vec::new(),
-            warped_vb: None,
-            warped_vb_cap: 0,
-            warped_ib: None,
-            warped_ib_cap: 0,
-            warped_index_count: 0,
+            warped_chunks: Vec::new(),
             pack_scratch: Vec::new(),
+            idx_scratch: Vec::new(),
+            pullback: None,
+            active_pullback_wrap_v: false,
+            active_use_pullback: false,
         }
+    }
+
+    fn ensure_pullback(&mut self, device: &wgpu::Device) {
+        if self.pullback.is_some() {
+            return;
+        }
+        let tex_size = device.limits().max_texture_dimension_2d.min(4096).max(1024);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("frac_pullback_tex"),
+            size: wgpu::Extent3d { width: tex_size, height: tex_size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let samp_repeat_v = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("frac_pullback_samp_repeat_v"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let samp_clamp_v = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("frac_pullback_samp_clamp_v"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let samp_repeat_v_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("frac_pullback_samp_repeat_v_nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let samp_clamp_v_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("frac_pullback_samp_clamp_v_nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frac_pullback_uniforms"),
+            size: std::mem::size_of::<PullbackUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frac_pullback_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let bg_repeat_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frac_pullback_bg_repeat"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samp_repeat_v) },
+            ],
+        });
+        let bg_clamp_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frac_pullback_bg_clamp"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samp_clamp_v) },
+            ],
+        });
+        let bg_repeat_v_nearest = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frac_pullback_bg_repeat_nearest"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samp_repeat_v_nearest) },
+            ],
+        });
+        let bg_clamp_v_nearest = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frac_pullback_bg_clamp_nearest"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samp_clamp_v_nearest) },
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("frac_pullback_shader"),
+            source: wgpu::ShaderSource::Wgsl(PULLBACK_WGSL.into()),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("frac_pullback_pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("frac_pullback_pipeline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        self.pullback = Some(PullbackGpuState {
+            pipeline,
+            uniform_buf,
+            tex_size,
+            tex,
+            tex_view,
+            bg_repeat_v,
+            bg_clamp_v,
+            bg_repeat_v_nearest,
+            bg_clamp_v_nearest,
+            cached_program_id: 0,
+            cached_batches_id: 0,
+            cached_uv_bounds: [0.0; 4],
+            cached_gpu_params: Vec::new(),
+        });
+    }
+
+    fn draw_pullback(&self, rpass: &mut wgpu::RenderPass<'_>) {
+        self.draw_pullback_mode(rpass, false);
+    }
+
+    fn draw_pullback_mode(&self, rpass: &mut wgpu::RenderPass<'_>, nearest: bool) {
+        let Some(pb) = &self.pullback else { return };
+        rpass.set_pipeline(&pb.pipeline);
+        let bg = match (self.active_pullback_wrap_v, nearest) {
+            (true, false) => &pb.bg_repeat_v,
+            (false, false) => &pb.bg_clamp_v,
+            (true, true) => &pb.bg_repeat_v_nearest,
+            (false, true) => &pb.bg_clamp_v_nearest,
+        };
+        rpass.set_bind_group(0, bg, &[]);
+        rpass.draw(0..3, 0..1);
     }
 
     fn rebuild_program(&mut self, device: &wgpu::Device, prog: &CompiledProgram, program_id: u64) {
@@ -209,12 +973,31 @@ impl FracGpuResources {
             });
         }
 
+        let uniform_buf_band1 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frac_frame_uniforms_band1"),
+            size: uniform_bytes as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group_band1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frac_frame_bg_band1"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf_band1.as_entire_binding(),
+            }],
+        });
+
         self.pipeline = Some(pipeline);
         self.warped_pipeline = Some(warped_pipeline);
         self.bind_group = Some(bind_group);
         self.uniform_buf = Some(uniform_buf);
+        self.bind_group_band1 = Some(bind_group_band1);
+        self.uniform_buf_band1 = Some(uniform_buf_band1);
         self.tile_meshes = tile_meshes;
-        self.warped_index_count = 0;
+        for ch in &mut self.warped_chunks {
+            ch.index_count = 0;
+        }
     }
 
     fn upload_batches(
@@ -273,56 +1056,130 @@ impl FracGpuResources {
             }
         }
 
-        // Upload tessellated warped/curved mesh vertices & indices (if any)
+        // Upload tessellated warped/curved mesh vertices & indices split into safe GPU buffer
+        // chunks strictly below `device.limits().max_buffer_size` (never panicking on large curved meshes!).
+        let mut chunk_idx = 0usize;
         if !batches.warped_indices.is_empty() && !batches.warped_vertices.is_empty() {
             let v_stride = warped_vertex_stride_bytes(ch_vec4s);
-            let v_count = batches.warped_vertices.len();
-            let i_count = batches.warped_indices.len();
-            let v_bytes = pack_warped_vertices_compact(
-                &batches.warped_vertices,
-                ch_vec4s,
-                &mut self.pack_scratch,
-            );
-            let i_bytes: &[u8] = bytemuck::cast_slice(&batches.warped_indices);
+            let safe_bytes = max_buf_bytes.min(64 * 1024 * 1024);
+            let max_verts_per_chunk = (safe_bytes / v_stride).max(4096);
+            let max_indices_per_chunk = ((safe_bytes / std::mem::size_of::<u32>()) / 3 * 3).max(12288);
+            let total_verts = batches.warped_vertices.len();
 
-            if v_count <= self.warped_vb_cap && self.warped_vb.is_some() {
-                queue.write_buffer(self.warped_vb.as_ref().unwrap(), 0, v_bytes);
-            } else {
-                let cap = v_count.next_power_of_two().max(256);
-                let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("frac_warped_vb"),
-                    size: (cap * v_stride) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                queue.write_buffer(&buf, 0, v_bytes);
-                self.warped_vb = Some(buf);
-                self.warped_vb_cap = cap;
+            let mut flush_chunk = |v_start: usize, v_end: usize, local_indices: &[u32]| {
+                if local_indices.is_empty() || v_end <= v_start {
+                    return;
+                }
+                let v_slice = &batches.warped_vertices[v_start..v_end];
+                let v_count = v_slice.len();
+                let i_count = local_indices.len();
+                let v_bytes = pack_warped_vertices_compact(v_slice, ch_vec4s, &mut self.pack_scratch);
+                let i_bytes: &[u8] = bytemuck::cast_slice(local_indices);
+
+                if chunk_idx < self.warped_chunks.len()
+                    && v_count <= self.warped_chunks[chunk_idx].vb_cap
+                    && i_count <= self.warped_chunks[chunk_idx].ib_cap
+                {
+                    let ch = &mut self.warped_chunks[chunk_idx];
+                    queue.write_buffer(&ch.vb, 0, v_bytes);
+                    queue.write_buffer(&ch.ib, 0, i_bytes);
+                    ch.index_count = i_count as u32;
+                } else {
+                    let v_cap = v_count.next_power_of_two().max(256).min(max_verts_per_chunk).max(v_count);
+                    let i_cap = i_count.next_power_of_two().max(256).min(max_indices_per_chunk).max(i_count);
+                    let vb = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("frac_warped_vb_chunk"),
+                        size: (v_cap * v_stride) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let ib = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("frac_warped_ib_chunk"),
+                        size: (i_cap * std::mem::size_of::<u32>()) as u64,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    queue.write_buffer(&vb, 0, v_bytes);
+                    queue.write_buffer(&ib, 0, i_bytes);
+                    let new_ch = WarpedMeshChunk {
+                        vb,
+                        vb_cap: v_cap,
+                        ib,
+                        ib_cap: i_cap,
+                        index_count: i_count as u32,
+                    };
+                    if chunk_idx < self.warped_chunks.len() {
+                        self.warped_chunks[chunk_idx] = new_ch;
+                    } else {
+                        self.warped_chunks.push(new_ch);
+                    }
+                }
+                chunk_idx += 1;
+            };
+
+            let mut cur_v_start = usize::MAX;
+            let mut cur_v_end = 0usize;
+            self.idx_scratch.clear();
+
+            for tri in batches.warped_indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= total_verts || i1 >= total_verts || i2 >= total_verts {
+                    continue;
+                }
+                let t_min = i0.min(i1).min(i2);
+                let t_max = i0.max(i1).max(i2) + 1;
+                if cur_v_start == usize::MAX {
+                    cur_v_start = t_min;
+                    cur_v_end = t_max;
+                } else {
+                    let cand_start = cur_v_start.min(t_min);
+                    let cand_end = cur_v_end.max(t_max);
+                    if cand_end - cand_start > max_verts_per_chunk
+                        || self.idx_scratch.len() + 3 > max_indices_per_chunk
+                    {
+                        // Rebase accumulated indices by cur_v_start before flushing
+                        let base = cur_v_start as u32;
+                        for idx in &mut self.idx_scratch {
+                            *idx -= base;
+                        }
+                        flush_chunk(cur_v_start, cur_v_end, &self.idx_scratch);
+                        self.idx_scratch.clear();
+                        cur_v_start = t_min;
+                        cur_v_end = t_max;
+                    } else {
+                        cur_v_start = cand_start;
+                        cur_v_end = cand_end;
+                    }
+                }
+                self.idx_scratch.push(i0 as u32);
+                self.idx_scratch.push(i1 as u32);
+                self.idx_scratch.push(i2 as u32);
             }
-
-            if i_count <= self.warped_ib_cap && self.warped_ib.is_some() {
-                queue.write_buffer(self.warped_ib.as_ref().unwrap(), 0, i_bytes);
-            } else {
-                let cap = i_count.next_power_of_two().max(256);
-                let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("frac_warped_ib"),
-                    size: (cap * std::mem::size_of::<u32>()) as u64,
-                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                queue.write_buffer(&buf, 0, i_bytes);
-                self.warped_ib = Some(buf);
-                self.warped_ib_cap = cap;
+            if !self.idx_scratch.is_empty() && cur_v_start != usize::MAX {
+                let base = cur_v_start as u32;
+                for idx in &mut self.idx_scratch {
+                    *idx -= base;
+                }
+                flush_chunk(cur_v_start, cur_v_end, &self.idx_scratch);
+                self.idx_scratch.clear();
             }
-
-            self.warped_index_count = i_count as u32;
-        } else {
-            self.warped_index_count = 0;
+        }
+        for ch in &mut self.warped_chunks[chunk_idx..] {
+            ch.index_count = 0;
+        }
+        if self.warped_chunks.len() > chunk_idx.max(1) {
+            self.warped_chunks.truncate(chunk_idx.max(1));
         }
     }
 
     fn draw_all(&self, rpass: &mut wgpu::RenderPass<'_>) {
-        let (Some(pipeline), Some(bg)) = (&self.pipeline, &self.bind_group) else { return };
+        if let Some(bg) = &self.bind_group {
+            self.draw_all_with_bg(rpass, bg);
+        }
+    }
+
+    fn draw_all_with_bg(&self, rpass: &mut wgpu::RenderPass<'_>, bg: &wgpu::BindGroup) {
+        let Some(pipeline) = &self.pipeline else { return };
         rpass.set_pipeline(pipeline);
         rpass.set_bind_group(0, bg, &[]);
         for mesh in &self.tile_meshes {
@@ -339,17 +1196,39 @@ impl FracGpuResources {
                 rpass.draw_indexed(0..mesh.index_count, 0, 0..chunk.count);
             }
         }
-        if self.warped_index_count > 0 {
-            if let (Some(wp), Some(vb), Some(ib)) =
-                (&self.warped_pipeline, &self.warped_vb, &self.warped_ib)
-            {
-                rpass.set_pipeline(wp);
-                rpass.set_bind_group(0, bg, &[]);
-                rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..self.warped_index_count, 0, 0..1);
+        if let Some(wp) = &self.warped_pipeline {
+            let mut bound = false;
+            for ch in &self.warped_chunks {
+                if ch.index_count == 0 {
+                    continue;
+                }
+                if !bound {
+                    rpass.set_pipeline(wp);
+                    rpass.set_bind_group(0, bg, &[]);
+                    bound = true;
+                }
+                rpass.set_vertex_buffer(0, ch.vb.slice(..));
+                rpass.set_index_buffer(ch.ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..ch.index_count, 0, 0..1);
             }
         }
+    }
+
+    fn write_uniforms_to(
+        &self,
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+        view_xform: [f32; 4],
+        px_info: [f32; 4],
+        params: &[[f32; 4]],
+    ) {
+        let mut data = Vec::with_capacity(2 + self.param_vec4_count);
+        data.push(view_xform);
+        data.push(px_info);
+        for i in 0..self.param_vec4_count {
+            data.push(params.get(i).copied().unwrap_or([0.0; 4]));
+        }
+        queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
     }
 
     fn write_uniforms(
@@ -359,14 +1238,109 @@ impl FracGpuResources {
         px_info: [f32; 4],
         params: &[[f32; 4]],
     ) {
-        let Some(buf) = &self.uniform_buf else { return };
-        let mut data = Vec::with_capacity(2 + self.param_vec4_count);
-        data.push(view_xform);
-        data.push(px_info);
-        for i in 0..self.param_vec4_count {
-            data.push(params.get(i).copied().unwrap_or([0.0; 4]));
+        if let Some(buf) = &self.uniform_buf {
+            self.write_uniforms_to(queue, buf, view_xform, px_info, params);
         }
-        queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
+    }
+
+    /// Execute Pass 1 of 2-pass GPU Inverse-Pullback (either 1 full band or 2 screen-density-matched
+    /// radial bands side-by-side in `pullback_tex`, each with 4-texel padding to prevent seam bleed).
+    fn render_pullback_pass1(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        spec: &PullbackSpec,
+        gpu_params: &[[f32; 4]],
+        clear_alpha: f64,
+    ) {
+        let Some(pb) = &self.pullback else { return };
+        let tex_size = pb.tex_size;
+        let [u0, v0, u1, v1] = spec.uv_bounds;
+        let vh = (v1 - v0).max(1e-6);
+        let sy = -2.0 / vh;
+        let oy = -((v0 + v1) * 0.5) * sy;
+
+        if let Some(u_split) = spec.band_split_u {
+            let half_w = tex_size / 2;
+            let usable_px = (half_w as f32 - 8.0).max(1.0);
+            let pad0 = (u_split - u0).max(1e-6) * (4.0 / usable_px);
+            let pad1 = (u1 - u_split).max(1e-6) * (4.0 / usable_px);
+
+            let (b0_lo, b0_hi) = (u0 - pad0, u_split + pad0);
+            let sx0 = 2.0 / (b0_hi - b0_lo).max(1e-6);
+            let ox0 = -((b0_lo + b0_hi) * 0.5) * sx0;
+            self.write_uniforms(
+                queue,
+                [sx0, sy, ox0, oy],
+                [half_w as f32, tex_size as f32, DEFAULT_DILATE_PX, 0.0],
+                gpu_params,
+            );
+
+            let (b1_lo, b1_hi) = (u_split - pad1, u1 + pad1);
+            let sx1 = 2.0 / (b1_hi - b1_lo).max(1e-6);
+            let ox1 = -((b1_lo + b1_hi) * 0.5) * sx1;
+            if let Some(buf1) = &self.uniform_buf_band1 {
+                self.write_uniforms_to(
+                    queue,
+                    buf1,
+                    [sx1, sy, ox1, oy],
+                    [half_w as f32, tex_size as f32, DEFAULT_DILATE_PX, 0.0],
+                    gpu_params,
+                );
+            }
+
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frac_pullback_pass1_2band"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &pb.tex_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: clear_alpha }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            // Left half: outer high-density Band 0
+            rpass.set_viewport(0.0, 0.0, half_w as f32, tex_size as f32, 0.0, 1.0);
+            rpass.set_scissor_rect(0, 0, half_w, tex_size);
+            if let Some(bg0) = &self.bind_group {
+                self.draw_all_with_bg(&mut rpass, bg0);
+            }
+            // Right half: inner spiral Band 1
+            rpass.set_viewport(half_w as f32, 0.0, half_w as f32, tex_size as f32, 0.0, 1.0);
+            rpass.set_scissor_rect(half_w, 0, tex_size - half_w, tex_size);
+            if let Some(bg1) = &self.bind_group_band1 {
+                self.draw_all_with_bg(&mut rpass, bg1);
+            }
+        } else {
+            let uw = (u1 - u0).max(1e-6);
+            let sx = 2.0 / uw;
+            let ox = -((u0 + u1) * 0.5) * sx;
+            self.write_uniforms(
+                queue,
+                [sx, sy, ox, oy],
+                [tex_size as f32, tex_size as f32, DEFAULT_DILATE_PX, 0.0],
+                gpu_params,
+            );
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frac_pullback_pass1"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &pb.tex_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: clear_alpha }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.draw_all(&mut rpass);
+        }
     }
 }
 
@@ -381,6 +1355,8 @@ pub struct FracPaintCallback {
     /// `[viewport_w_px, viewport_h_px, dilate_px, 0.0]` in physical pixels.
     pub px_info: [f32; 4],
     pub gpu_params: Vec<[f32; 4]>,
+    /// Optional 2-pass GPU Inverse-Pullback spec (when `batches` were evaluated in flat `(u, v)` space).
+    pub pullback: Option<PullbackSpec>,
 }
 
 impl egui_wgpu::CallbackTrait for FracPaintCallback {
@@ -389,7 +1365,7 @@ impl egui_wgpu::CallbackTrait for FracPaintCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
+        egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(res) = callback_resources.get_mut::<FracGpuResources>() else {
@@ -401,7 +1377,44 @@ impl egui_wgpu::CallbackTrait for FracPaintCallback {
         if res.batches_id != self.batches_id {
             res.upload_batches(device, queue, &self.batches, self.batches_id);
         }
-        res.write_uniforms(queue, self.view_xform, self.px_info, &self.gpu_params);
+        if let Some(ref spec) = self.pullback {
+            res.ensure_pullback(device);
+            res.active_use_pullback = true;
+            res.active_pullback_wrap_v = spec.domain_info[2] > 0.5;
+            let (needs_pass1, tex_size) = {
+                let pb = res.pullback.as_ref().unwrap();
+                let dirty = pb.cached_program_id != self.program_id
+                    || pb.cached_batches_id != self.batches_id
+                    || pb.cached_uv_bounds != spec.uv_bounds
+                    || pb.cached_gpu_params != self.gpu_params;
+                (dirty, pb.tex_size)
+            };
+            if needs_pass1 {
+                res.render_pullback_pass1(egui_encoder, queue, spec, &self.gpu_params, 1.0);
+                let pb = res.pullback.as_mut().unwrap();
+                pb.cached_program_id = self.program_id;
+                pb.cached_batches_id = self.batches_id;
+                pb.cached_uv_bounds = spec.uv_bounds;
+                pb.cached_gpu_params = self.gpu_params.clone();
+            }
+            let pb = res.pullback.as_ref().unwrap();
+            let pb_u = PullbackUniforms {
+                view_xform: self.view_xform,
+                px_info: [self.px_info[0], self.px_info[1], spec.mode as f32, 0.0],
+                params0: spec.params0,
+                params1: spec.params1,
+                uv_bounds: spec.uv_bounds,
+                domain_info: spec.domain_info,
+                band_info: spec.gpu_band_info(tex_size),
+                clip_info: spec.clip_info,
+                clip_extra: spec.clip_extra,
+                clip_verts: spec.clip_verts,
+            };
+            queue.write_buffer(&pb.uniform_buf, 0, bytemuck::bytes_of(&pb_u));
+        } else {
+            res.active_use_pullback = false;
+            res.write_uniforms(queue, self.view_xform, self.px_info, &self.gpu_params);
+        }
         Vec::new()
     }
 
@@ -412,7 +1425,11 @@ impl egui_wgpu::CallbackTrait for FracPaintCallback {
         callback_resources: &egui_wgpu::CallbackResources,
     ) {
         let Some(res) = callback_resources.get::<FracGpuResources>() else { return };
-        res.draw_all(render_pass);
+        if res.active_use_pullback {
+            res.draw_pullback(render_pass);
+        } else {
+            res.draw_all(render_pass);
+        }
     }
 }
 
@@ -540,15 +1557,16 @@ fn build_warped_pipeline(
         push_constant_ranges: &[],
     });
 
-    const ALL_WARPED_ATTRS: [wgpu::VertexAttribute; 6] = [
+    const ALL_WARPED_ATTRS: [wgpu::VertexAttribute; 7] = [
         wgpu::VertexAttribute { offset: 0,  shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
         wgpu::VertexAttribute { offset: 8,  shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
-        wgpu::VertexAttribute { offset: 16, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
-        wgpu::VertexAttribute { offset: 32, shader_location: 3, format: wgpu::VertexFormat::Float32x4 },
-        wgpu::VertexAttribute { offset: 48, shader_location: 4, format: wgpu::VertexFormat::Float32x4 },
-        wgpu::VertexAttribute { offset: 64, shader_location: 5, format: wgpu::VertexFormat::Float32x4 },
+        wgpu::VertexAttribute { offset: 16, shader_location: 6, format: wgpu::VertexFormat::Float32x2 },
+        wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+        wgpu::VertexAttribute { offset: 40, shader_location: 3, format: wgpu::VertexFormat::Float32x4 },
+        wgpu::VertexAttribute { offset: 56, shader_location: 4, format: wgpu::VertexFormat::Float32x4 },
+        wgpu::VertexAttribute { offset: 72, shader_location: 5, format: wgpu::VertexFormat::Float32x4 },
     ];
-    let attr_count = 2 + used_channel_vec4s.min(4);
+    let attr_count = 3 + used_channel_vec4s.min(4);
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: warped_vertex_stride_bytes(used_channel_vec4s) as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -1067,6 +2085,7 @@ where
                 }),
                 max_instances: None,
                 px_per_world: out_ppw * (ss as f64),
+                skip_root_warp: false,
             };
 
             let flush_chunk = |res: &mut FracGpuResources,
@@ -1441,6 +2460,7 @@ where
                 }),
                 max_instances: None,
                 px_per_world: out_ppw * (ss as f64),
+                skip_root_warp: false,
             };
 
             on_progress(ExportProgress {
@@ -1581,4 +2601,294 @@ where
     drop(res);
 
     Ok((out_w, out_h, out_rgba, total_rendered_instances))
+}
+
+/// Offscreen 2-pass GPU Inverse-Pullback render (native):
+/// Pass 1 renders `rectilinear_batches` (evaluated with `skip_root_warp = true` over
+/// `spec.eval_viewport()`) into a crisp GPU texture, then Pass 2 samples it per pixel
+/// via analytical `W_root^{-1}(world_xy)` with 4-tap RGSS anti-aliasing!
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_pullback_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    prog: &CompiledProgram,
+    rectilinear_batches: &RenderBatches,
+    uniforms: &[SlotVal],
+    spec: &PullbackSpec,
+    bounds: [f64; 4],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut res = FracGpuResources::new(format);
+    res.rebuild_program(device, prog, 1);
+    res.upload_batches(device, queue, rectilinear_batches, 1);
+    res.ensure_pullback(device);
+    let gpu_params = prog.pack_gpu_params(uniforms);
+
+    let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("frac_offscreen_pullback_out"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let tex_size = res.pullback.as_ref().unwrap().tex_size;
+    let [b0, b1, b2, b3] = bounds;
+    let bw = (b2 - b0).max(1e-9);
+    let bh = (b3 - b1).max(1e-9);
+    let sx2 = (2.0 / bw) as f32;
+    let sy2 = (2.0 / bh) as f32;
+    let ox2 = -(((b0 + b2) * 0.5) as f32) * sx2;
+    let oy2 = -(((b1 + b3) * 0.5) as f32) * sy2;
+
+    res.active_pullback_wrap_v = spec.domain_info[2] > 0.5;
+    let pb_u = PullbackUniforms {
+        view_xform: [sx2, sy2, ox2, oy2],
+        px_info: [width as f32, height as f32, spec.mode as f32, 0.0],
+        params0: spec.params0,
+        params1: spec.params1,
+        uv_bounds: spec.uv_bounds,
+        domain_info: spec.domain_info,
+        band_info: spec.gpu_band_info(tex_size),
+        clip_info: spec.clip_info,
+        clip_extra: spec.clip_extra,
+        clip_verts: spec.clip_verts,
+    };
+    queue.write_buffer(&res.pullback.as_ref().unwrap().uniform_buf, 0, bytemuck::bytes_of(&pb_u));
+
+    let unpadded_bpr = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("frac_offscreen_pullback_rb"),
+        size: (padded_bpr * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("frac_offscreen_pullback_enc"),
+    });
+    // Pass 1: rectilinear (u, v) -> pullback_tex (1-band or 2-band radial density matched)
+    res.render_pullback_pass1(&mut enc, queue, spec, &gpu_params, 1.0);
+    // Pass 2: fullscreen inverse-pullback -> out_tex
+    {
+        let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("frac_offscreen_pullback_p2"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        res.draw_pullback(&mut rpass);
+    }
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+
+    let mapped = slice.get_mapped_range();
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height as usize {
+        let src = &mapped[y * padded_bpr as usize..y * padded_bpr as usize + unpadded_bpr as usize];
+        rgba[y * unpadded_bpr as usize..(y + 1) * unpadded_bpr as usize].copy_from_slice(src);
+    }
+    drop(mapped);
+    readback.unmap();
+    Ok(rgba)
+}
+
+/// Strict unfiltered sentinel-alpha (`alpha = 0`) GPU gap-audit render for 2-pass Pullback.
+///
+/// Clears BOTH Pass 1 (`pullback_tex`) and Pass 2 (`out_tex`) to transparent `[0, 0, 0, 0]`,
+/// samples Pass 1 with `FilterMode::Nearest` and 1-tap (no RGSS smoothing), and returns:
+/// `(pass1_rgba, pass1_dim, pass2_rgba)` so tests can catch even a single 1-pixel crack!
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_pullback_audit_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    prog: &CompiledProgram,
+    rectilinear_batches: &RenderBatches,
+    uniforms: &[SlotVal],
+    spec: &PullbackSpec,
+    bounds: [f64; 4],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, u32, Vec<u8>), String> {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut res = FracGpuResources::new(format);
+    res.rebuild_program(device, prog, 1);
+    res.upload_batches(device, queue, rectilinear_batches, 1);
+    res.ensure_pullback(device);
+    let gpu_params = prog.pack_gpu_params(uniforms);
+
+    let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("frac_offscreen_pullback_audit_out"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let tex_size = res.pullback.as_ref().unwrap().tex_size;
+    let [b0, b1, b2, b3] = bounds;
+    let bw = (b2 - b0).max(1e-9);
+    let bh = (b3 - b1).max(1e-9);
+    let sx2 = (2.0 / bw) as f32;
+    let sy2 = (2.0 / bh) as f32;
+    let ox2 = -(((b0 + b2) * 0.5) as f32) * sx2;
+    let oy2 = -(((b1 + b3) * 0.5) as f32) * sy2;
+
+    res.active_pullback_wrap_v = spec.domain_info[2] > 0.5;
+    let pb_u = PullbackUniforms {
+        view_xform: [sx2, sy2, ox2, oy2],
+        px_info: [width as f32, height as f32, spec.mode as f32, 1.0], // 1.0 = strict 1-tap audit
+        params0: spec.params0,
+        params1: spec.params1,
+        uv_bounds: spec.uv_bounds,
+        domain_info: spec.domain_info,
+        band_info: spec.gpu_band_info(tex_size),
+        clip_info: spec.clip_info,
+        clip_extra: spec.clip_extra,
+        clip_verts: spec.clip_verts,
+    };
+    queue.write_buffer(&res.pullback.as_ref().unwrap().uniform_buf, 0, bytemuck::bytes_of(&pb_u));
+
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let p1_unpadded = tex_size * 4;
+    let p1_padded = p1_unpadded.div_ceil(align) * align;
+    let p1_rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("frac_audit_p1_rb"),
+        size: (p1_padded * tex_size) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let p2_unpadded = width * 4;
+    let p2_padded = p2_unpadded.div_ceil(align) * align;
+    let p2_rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("frac_audit_p2_rb"),
+        size: (p2_padded * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("frac_audit_enc"),
+    });
+    // Pass 1: sentinel transparent clear (alpha = 0)
+    res.render_pullback_pass1(&mut enc, queue, spec, &gpu_params, 0.0);
+    // Pass 2: sentinel transparent clear + strict 1-tap Nearest sampling
+    {
+        let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("frac_audit_p2"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        res.draw_pullback_mode(&mut rpass, true);
+    }
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &res.pullback.as_ref().unwrap().tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &p1_rb,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(p1_padded),
+                rows_per_image: Some(tex_size),
+            },
+        },
+        wgpu::Extent3d { width: tex_size, height: tex_size, depth_or_array_layers: 1 },
+    );
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &p2_rb,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(p2_padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+
+    let read_buf = |buf: &wgpu::Buffer, w: u32, h: u32, unpadded: u32, padded: u32| -> Result<Vec<u8>, String> {
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+        let mapped = slice.get_mapped_range();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src = &mapped[y * padded as usize..y * padded as usize + unpadded as usize];
+            rgba[y * unpadded as usize..(y + 1) * unpadded as usize].copy_from_slice(src);
+        }
+        drop(mapped);
+        buf.unmap();
+        Ok(rgba)
+    };
+
+    let p1 = read_buf(&p1_rb, tex_size, tex_size, p1_unpadded, p1_padded)?;
+    let p2 = read_buf(&p2_rb, width, height, p2_unpadded, p2_padded)?;
+    Ok((p1, tex_size, p2))
 }

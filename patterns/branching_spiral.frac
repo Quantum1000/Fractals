@@ -1,10 +1,22 @@
-# Smooth Conformal Logarithmic Spiral with Recursive Branching Warps
-# Uses a simple curved-cut square partition wrapped in `log_polar` (no corner-cutting!),
-# plus a recursive inner `swirl` warp inside child 1 so secondary spirals branch off the main arm.
+# Infinite Logarithmic Spiral with Boundary-Preserving Outer Frame & Watertight Branching Swirls
+# `strip.peel` partitions the infinite inward spiral strip into a finite outer band (`sq`)
+# plus an identical shifted infinite remainder (`peel (1.0, 0.0) as core : strip`),
+# extending infinitely to the right when unwarped and filling all the way to exact center with ZERO hole.
+# Inside each band, `sq.branch_split` uses curved cuts and a strictly boundary-fixing `swirl`.
+
+tile strip {
+    sides 4
+    canonical (0.0, 0.0) (1.0, 0.0) (1.0, 1.0) (0.0, 1.0)
+}
 
 tile sq {
     sides 4
     canonical (0.0, 0.0) (1.0, 0.0) (1.0, 1.0) (0.0, 1.0)
+}
+
+partition strip.peel {
+    child 0 = band : sq
+    peel (1.0, 0.0) as core : strip
 }
 
 partition sq.branch_split {
@@ -60,18 +72,28 @@ scheme SpiralPalette {
 }
 
 pattern {
-    root sq
-    warp log_polar(turns = turns, growth = growth)
+    root strip
+    warp perimeter_spiral(turns = turns, growth = growth, roundness = roundness)
 
     params {
-        turns: float(0.25..3.0) = 1.25
-        growth: float(0.6..4.0) = 2.4
-        branch_twist: float(-3.0..3.0) = 1.35
+        turns: float(0.1..2.0) = 0.5
+        growth: float(0.3..3.0) = 1.2
+        roundness: float(0.0..1.0) = 0.55
+        branch_twist: float(-3.5..3.5) = 1.8
     }
 
     use SpiralPalette as pal
 
     shade pal
+
+    rule strip -> strip.peel {
+        child band {
+            pal.u.step_out(0.52)
+        }
+        child core {
+            pal.u.step_in(0.82)
+        }
+    }
 
     rule sq -> sq.branch_split {
         child inner_a {

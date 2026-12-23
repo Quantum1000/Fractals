@@ -1,11 +1,23 @@
-# 3/4-Circle + 1/4-Square Continuous Perimeter-Parallel Warp
-# Constant-u rings run parallel to the circular perimeter across Quadrants II, III, IV,
-# enter Quadrant I parallel to the square's edges, and meet at exact 90-degree corners.
-# Drag `roundness` to smoothly morph the interior core, or `twist` to spiral the foliation!
+# 3/4-Circle + 1/4-Square via Generalized `concentric` Warp
+# The 3/4-circle + 1/4-square boundary is declared directly as a normal 5-sided curved tile,
+# and `warp concentric(...)` generates perimeter-parallel concentric rings on ANY tile shape!
+# Drag `roundness` to smoothly morph the interior core, or `twist` to spiral the foliation.
+
+tile circle_square {
+    sides 5
+    canonical (1.0, 0.0) (1.0, 1.0) (0.0, 1.0) (-1.0, 0.0) (0.0, -1.0)
+    edge 2 arc 0.41421356
+    edge 3 arc 0.41421356
+    edge 4 arc 0.41421356
+}
 
 tile sq {
     sides 4
     canonical (0.0, 0.0) (1.0, 0.0) (1.0, 1.0) (0.0, 1.0)
+}
+
+partition circle_square.chart {
+    child 0 = cell : sq
 }
 
 partition sq.grid {
@@ -61,8 +73,8 @@ scheme FoliationPalette {
 }
 
 pattern {
-    root sq
-    warp circle_square(radius = 1.0, roundness = roundness, twist = twist)
+    root circle_square
+    warp concentric(roundness = roundness, twist = twist, cx = 0.0, cy = 0.0)
 
     params {
         roundness: float(0.0..1.0) = 0.0
@@ -72,6 +84,8 @@ pattern {
     use FoliationPalette as pal
 
     shade pal
+
+    rule circle_square -> circle_square.chart {}
 
     rule sq -> sq.grid {
         child bl {

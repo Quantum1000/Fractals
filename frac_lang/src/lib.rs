@@ -28,12 +28,17 @@ pub mod api {
     };
     pub use crate::evaluator::{evaluate, EvalConfig, RenderTree, Value};
     pub use crate::compiler::{
-        compile, evaluate_batches, evaluate_shaded_preview, evaluate_task,
-        evaluate_task_cancelable, evaluate_task_streaming, evaluate_task_with_counter,
-        expand_seed_tasks, pick_tile_at, trace_child_path_slots, triangulate_polygon,
-        CompiledProgram, CompiledUniform, EvalScratch, EvalTask, EvalViewport, FastEvalConfig,
-        GpuShadePlan, IncrementalEvaluator, PickedStep, PickedTile, RenderBatches,
-        ShadedPreviewPoly, SizeMetric, SlotVal, TileInstance, WarpedVertex,
+        compile, compute_blueprint_warp_context, eval_root_warp_op, evaluate_batches,
+        evaluate_pixel_exact, evaluate_shaded_preview, evaluate_shaded_preview_warped,
+        evaluate_task, evaluate_task_cancelable, evaluate_task_streaming,
+        evaluate_task_with_counter, expand_seed_tasks, pick_tile_at,
+        render_reference_option_a_rgba, trace_child_path_slots, triangulate_polygon,
+        BlueprintWarpContext, CompiledProgram, CompiledUniform, EvalScratch, EvalTask,
+        EvalViewport, FastEvalConfig, GpuShadePlan, IncrementalEvaluator, PickedStep, PickedTile,
+        RenderBatches, ShadedPreviewPoly, SizeMetric, SlotVal, TileInstance, WarpedAncestorContext,
+        WarpedVertex,
     };
-    pub use crate::warp::{CurveEdge, DiffMetrics, WarpChain, WarpOp};
+    pub use crate::warp::{
+        tessellate_warped_polygon, ClipShape, CurveEdge, DiffMetrics, WarpChain, WarpOp,
+    };
 }

@@ -187,6 +187,22 @@ pub struct NavTransition {
     pub to_scale: Option<f64>,
 }
 
+/// Interactive Fundamental-Cell Placement state inside the Blueprint Canvas.
+/// Lets the user choose an intrinsic chart warp from a menu and drag its origin, radius/scale,
+/// and orientation directly inside an existing tile boundary `∂T`.
+#[derive(Clone, Debug)]
+pub struct WarpCellPlacementState {
+    pub warp_kind: String,
+    pub center: [f64; 2],
+    pub radius: f64,
+    pub angle_offset: f64,
+    pub turns: f64,
+    pub growth: f64,
+    pub enable_peel: bool,
+    /// `0 = none, 1 = center handle, 2 = rim/angle handle`
+    pub dragging_handle: u8,
+}
+
 #[derive(Clone, Debug)]
 pub struct TileCornerDragState {
     pub tile_name: String,
@@ -218,6 +234,14 @@ pub struct GeomEditorState {
     /// When `true`, renders actual shaded fractal colors inside the Blueprint Canvas up to the
     /// current blueprint depth, with high-contrast outlined partition overlays.
     pub show_colors: bool,
+    /// When `true` (default), renders the Blueprint through active warps (`log_polar`, `perimeter_spiral`,
+    /// `swirl`, curved cuts, etc.) so you see and edit the exact rendered shape!
+    pub show_warped: bool,
+    /// When `true` (default), overlays the implicit `(u, v)` coordinate grid created by active warps
+    /// (both parent warp grid and per-child interior warp sub-grids).
+    pub show_warp_grid: bool,
+    /// Tracks whether warped rendering was active on the previous frame (auto-fits camera on toggle).
+    pub last_warped_active: bool,
     pub focus_stack: Vec<FocusFrame>,
     pub parent_choice_idx: usize,
     pub camera: BlueprintCamera,
@@ -231,11 +255,14 @@ pub struct GeomEditorState {
     /// Pinned canonical vertices per tile (`tile_name -> {v_idx}`).
     pub pinned_tile_vertices: HashMap<String, BTreeSet<usize>>,
 
-    /// Active drag state (partition vertex, cut perpendicular drag, or tile canonical corner).
+    /// Active drag state (partition vertex, cut perpendicular drag, cut bulge handle, or tile corner).
     pub dragging_part_vertex: Option<String>,
     pub dragging_cut: Option<CutDragState>,
+    pub dragging_cut_bulge: Option<usize>,
     pub dragging_tile_vertex: Option<usize>,
     pub dragging_tile_corner: Option<TileCornerDragState>,
+    /// Interactive Fundamental-Cell Placement mode overlay (if active).
+    pub warp_cell_placement: Option<WarpCellPlacementState>,
 
     /// Captured hit target when right-clicking a canvas.
     pub part_context_target: Option<PartitionContextTarget>,
@@ -313,6 +340,9 @@ impl Default for GeomEditorState {
             down_depth: 1,
             canonical_frame: false,
             show_colors: false,
+            show_warped: true,
+            show_warp_grid: true,
+            last_warped_active: false,
             focus_stack: Vec::new(),
             parent_choice_idx: 0,
             camera: BlueprintCamera::default(),
@@ -323,8 +353,10 @@ impl Default for GeomEditorState {
             pinned_tile_vertices: HashMap::new(),
             dragging_part_vertex: None,
             dragging_cut: None,
+            dragging_cut_bulge: None,
             dragging_tile_vertex: None,
             dragging_tile_corner: None,
+            warp_cell_placement: None,
             part_context_target: None,
             tile_context_target: None,
             cut_start_vertex: None,
@@ -920,6 +952,7 @@ fn ui_geom_sidebar(
                                 guides: Vec::new(),
                                 cuts: Vec::new(),
                                 child_names: Vec::new(),
+                                peels: Vec::new(),
                             }),
                             DUMMY_SPAN,
                         ));
@@ -1004,6 +1037,23 @@ fn ui_geom_sidebar(
                 ui.label("Name:");
                 ui.add(egui::TextEdit::singleline(&mut studio.geom.new_tile_name).desired_width(85.0).hint_text("hex"));
             });
+            if ui.button("Circle (Disk)").clicked() {
+                let base = if studio.geom.new_tile_name.trim().is_empty() {
+                    "disk".to_string()
+                } else {
+                    sanitize_ident(&studio.geom.new_tile_name)
+                };
+                let unique = next_unique_tile_name(tile_list, &base);
+                let u_clone = unique.clone();
+                outcome = studio.mutate_ast(true, |f| {
+                    add_circle_tile_with_default_partition(f, &u_clone, [0.5, 0.5], 0.5);
+                    true
+                });
+                studio.geom.focus_partition(unique, "split".to_string(), true);
+                studio.geom.new_tile_name.clear();
+                ui.close_menu();
+            }
+            ui.separator();
             for &(label, pts) in TILE_PRESETS {
                 if ui.button(label).clicked() {
                     let base = if studio.geom.new_tile_name.trim().is_empty() {
@@ -1625,7 +1675,31 @@ fn ui_geom_sidebar(
         }
     }
 
-    // 4b. Unified Rule, Alignment & Shading Inspector (synced with Blueprint focus & selected faces)
+    // 4b. Visual Warps & Infinite Peel Inspector (Root Warp, Watertight Child Interior Warps, Infinite Peels)
+    ui.add_space(6.0);
+    ui.separator();
+    let has_warps_or_peels = file.items.iter().any(|i| match &i.node {
+        Item::Pattern(p) => p.warp.is_some(),
+        Item::Partition(p) => !p.peels.is_empty(),
+        _ => false,
+    });
+    egui::CollapsingHeader::new(egui::RichText::new("Warps & Infinite Peel").strong())
+        .default_open(has_warps_or_peels)
+        .show(ui, |ui| {
+            if let Some(o) = super::warp_ui::ui_warps_and_peels_inspector(
+                ui,
+                studio,
+                file,
+                tile_list,
+                &sel_key.0,
+                &sel_key.1,
+                &preview,
+            ) {
+                outcome = Some(o);
+            }
+        });
+
+    // 4c. Unified Rule, Alignment & Shading Inspector (synced with Blueprint focus & selected faces)
     ui.add_space(6.0);
     ui.separator();
     egui::CollapsingHeader::new(egui::RichText::new("Rules & Shading").strong())
@@ -2035,6 +2109,7 @@ fn ui_partition_editor(
                                 guides: Vec::new(),
                                 cuts: Vec::new(),
                                 child_names: Vec::new(),
+                                peels: Vec::new(),
                             }),
                             DUMMY_SPAN,
                         ));
@@ -3315,6 +3390,7 @@ fn ui_tile_editor(
                                         .collect(),
                                     canonical_exprs: Vec::new(),
                                     edge_curves: Vec::new(),
+                                    circle: None,
                                     warp: None,
                                     symmetry: None,
                                 }),
@@ -3890,6 +3966,7 @@ pub fn create_tile_from_face(
                 .collect(),
             canonical_exprs: Vec::new(),
             edge_curves: Vec::new(),
+            circle: None,
             warp: None,
             symmetry: None,
         }),
@@ -3915,6 +3992,7 @@ pub fn create_tile_from_face(
             guides: Vec::new(),
             cuts: Vec::new(),
             child_names: Vec::new(),
+            peels: Vec::new(),
         }),
         DUMMY_SPAN,
     );
@@ -4016,6 +4094,90 @@ pub const TILE_PRESETS: &[(&str, &[[f64; 2]])] = &[
     ),
 ];
 
+/// Add a new circular tile `tile <name> { circle (cx, cy) radius r }` with a starter partition.
+pub fn add_circle_tile_with_default_partition(
+    file: &mut File,
+    tile_name: &str,
+    center: [f64; 2],
+    radius: f64,
+) {
+    let r = radius.abs().max(1e-3);
+    let q_bulge = 2.0_f64.sqrt() - 1.0;
+    let pts = [
+        [center[0] + r, center[1]],
+        [center[0], center[1] + r],
+        [center[0] - r, center[1]],
+        [center[0], center[1] - r],
+    ];
+    let t_ins = file
+        .items
+        .iter()
+        .rposition(|i| matches!(i.node, Item::Tile(_)))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    file.items.insert(
+        t_ins,
+        Spanned::new(
+            Item::Tile(TileDecl {
+                name: TileRef(Spanned::new(tile_name.to_string(), DUMMY_SPAN)),
+                sides: Spanned::new(4, DUMMY_SPAN),
+                canonical: pts
+                    .iter()
+                    .map(|&[x, y]| Spanned::new(Point { x, y }, DUMMY_SPAN))
+                    .collect(),
+                canonical_exprs: Vec::new(),
+                edge_curves: (0..4u32)
+                    .map(|i| {
+                        Spanned::new(
+                            frac_lang::ast::TileEdgeCurve {
+                                edge_index: Spanned::new(i, DUMMY_SPAN),
+                                curve: frac_lang::ast::EdgeCurve::Arc {
+                                    bulge: q_bulge,
+                                    bulge_expr: None,
+                                },
+                            },
+                            DUMMY_SPAN,
+                        )
+                    })
+                    .collect(),
+                circle: Some(Spanned::new(
+                    frac_lang::ast::TileCircle {
+                        center: Point { x: center[0], y: center[1] },
+                        radius: r,
+                    },
+                    DUMMY_SPAN,
+                )),
+                warp: None,
+                symmetry: Some(Spanned::new(frac_lang::ast::SymmetryGroup::Dihedral(4), DUMMY_SPAN)),
+            }),
+            DUMMY_SPAN,
+        ),
+    );
+
+    let p_ins = file
+        .items
+        .iter()
+        .rposition(|i| matches!(i.node, Item::Partition(_)))
+        .map(|i| i + 1)
+        .unwrap_or(t_ins + 1);
+    file.items.insert(
+        p_ins,
+        Spanned::new(
+            Item::Partition(PartitionDecl {
+                tile: TileRef(Spanned::new(tile_name.to_string(), DUMMY_SPAN)),
+                tile_is_class: false,
+                name: PartitionRef(Spanned::new("split".to_string(), DUMMY_SPAN)),
+                vertices: Vec::new(),
+                guides: Vec::new(),
+                cuts: Vec::new(),
+                child_names: Vec::new(),
+                peels: Vec::new(),
+            }),
+            DUMMY_SPAN,
+        ),
+    );
+}
+
 /// Add a new tile and an empty `split` partition to `file`.
 /// If `file` has no `pattern { ... }` block yet (e.g. a brand-new empty pattern),
 /// also bootstraps a minimal compiling `pattern` block rooted at `tile_name`.
@@ -4038,6 +4200,7 @@ pub fn add_tile_with_default_partition(file: &mut File, tile_name: &str, pts: &[
                     .collect(),
                 canonical_exprs: Vec::new(),
                 edge_curves: Vec::new(),
+                circle: None,
                 warp: None,
                 symmetry: None,
             }),
@@ -4062,6 +4225,7 @@ pub fn add_tile_with_default_partition(file: &mut File, tile_name: &str, pts: &[
                 guides: Vec::new(),
                 cuts: Vec::new(),
                 child_names: Vec::new(),
+                peels: Vec::new(),
             }),
             DUMMY_SPAN,
         ),
@@ -4473,6 +4637,7 @@ pub fn duplicate_tile(file: &mut File, tile_name: &str) -> Option<String> {
                 guides: Vec::new(),
                 cuts: Vec::new(),
                 child_names: Vec::new(),
+                peels: Vec::new(),
             }),
             DUMMY_SPAN,
         ),

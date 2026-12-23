@@ -72,6 +72,8 @@ pub struct ChildInfo {
     /// the child tile's canonical domain bijectively onto this curved face.
     /// `None` when all edges are straight (pure affine fast path).
     pub curve_warp: Option<crate::warp::WarpChain>,
+    /// True when this child came from a `peel (dx, dy)` infinite-space remainder declaration.
+    pub is_peel: bool,
 }
 
 /// The complete output of a successful normalization pass.

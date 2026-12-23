@@ -8,6 +8,7 @@ pub mod context_tree;
 pub mod geom_editor;
 pub mod inspector;
 pub mod rule_editor;
+pub mod warp_ui;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -13,9 +13,12 @@ pub use ir::{
     IrWarpCall, PartitionId, SlotId, SlotVal, TileId, UniformId,
 };
 pub use vm::{
-    evaluate_shaded_preview, evaluate_task, evaluate_task_cancelable, evaluate_task_streaming,
-    evaluate_task_with_counter, expand_seed_tasks, pick_tile_at, trace_child_path_slots,
-    EvalScratch, EvalTask, IncrementalEvaluator, PickedStep, PickedTile, ShadedPreviewPoly,
+    compute_blueprint_warp_context, eval_root_warp_op, evaluate_pixel_exact,
+    evaluate_shaded_preview, evaluate_shaded_preview_warped, evaluate_task,
+    evaluate_task_cancelable, evaluate_task_streaming, evaluate_task_with_counter,
+    expand_seed_tasks, pick_tile_at, render_reference_option_a_rgba, trace_child_path_slots,
+    BlueprintWarpContext, EvalScratch, EvalTask, IncrementalEvaluator, PickedStep, PickedTile,
+    ShadedPreviewPoly, WarpedAncestorContext,
 };
 pub use wgsl::{
     pack_uniform_vec4, GpuShadePlan, GpuUniformBinding, LeafChannelBinding, MAX_LEAF_FLOATS,
@@ -41,6 +44,7 @@ pub struct TileInstance {
 pub struct WarpedVertex {
     pub world_pos: [f32; 2],
     pub local_uv: [f32; 2],
+    pub outward_dir: [f32; 2],
     pub channels: [f32; MAX_LEAF_FLOATS],
 }
 
@@ -132,6 +136,10 @@ pub struct FastEvalConfig {
     /// Approximate screen/export pixel density (`pixels / world_unit`) used to choose
     /// adaptive curve subdivision for warped/curved tiles.
     pub px_per_world: f64,
+    /// When `true`, skip `prog.root_warp` during evaluation so tiles are emitted in flat
+    /// rectilinear `(u, v)` strip coordinates (used by the GPU inverse-pullback renderer),
+    /// while still scaling `min_size` cutoffs by the real `root_warp` Jacobian!
+    pub skip_root_warp: bool,
 }
 
 impl Default for FastEvalConfig {
@@ -143,6 +151,7 @@ impl Default for FastEvalConfig {
             viewport: None,
             max_instances: Some(1_500_000),
             px_per_world: 800.0,
+            skip_root_warp: false,
         }
     }
 }
@@ -186,15 +195,55 @@ impl CompiledProgram {
         out
     }
 
+    /// Exact containing clip shape `∂T` for the root tile when a Type-2 chart `root_warp`
+    /// (`log_polar`, `perimeter_spiral`) is active.
+    ///
+    /// Guarantees chart warps respect ANY tile boundary (circle, square, triangle, pentagon,
+    /// curved tile) without ever distorting `∂T`!
+    pub fn root_clip_shape(&self, uniform_values: &[SlotVal]) -> Option<crate::warp::ClipShape> {
+        let op = vm::eval_root_warp_op(self, uniform_values)?;
+        let root_tile = &self.tiles[self.root_tile as usize];
+        match op {
+            crate::warp::WarpOp::LogPolar { .. }
+            | crate::warp::WarpOp::PerimeterSpiral { .. } => {
+                Some(crate::warp::ClipShape::from_tile(
+                    &root_tile.canonical,
+                    &root_tile.edge_curves,
+                    root_tile.circle,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Compute effective world-space root bounds under the active uniform values
-    /// (accounts for outer pattern `warp` / root tile `warp` / curved root edges).
+    /// (accounts for outer pattern `warp` / root tile `warp` / curved root edges / infinite peels).
     pub fn effective_root_bounds(&self, uniform_values: &[SlotVal]) -> [f64; 4] {
+        if let Some(clip) = self.root_clip_shape(uniform_values) {
+            return clip.bounds();
+        }
         let root_warp = vm::build_root_warp(self, uniform_values);
-        let root_pts = &self.tiles[self.root_tile as usize].canonical;
+        let root_tile = &self.tiles[self.root_tile as usize];
+        let root_pts = &root_tile.canonical;
         if root_warp.is_pure_affine() {
             compute_bounds(root_pts)
         } else {
-            root_warp.conservative_bounds(root_pts)
+            let mut b = root_warp.conservative_bounds(root_pts);
+            if !root_tile.peel_shifts.is_empty() {
+                let c = root_tile.canonical_centroid;
+                for &[du, dv] in &root_tile.peel_shifts {
+                    for &s in &[1.0, 3.0, 8.0, 16.0] {
+                        let p = root_warp.eval([c[0] + s * du, c[1] + s * dv]);
+                        if p[0].is_finite() && p[1].is_finite() {
+                            b[0] = b[0].min(p[0]);
+                            b[1] = b[1].min(p[1]);
+                            b[2] = b[2].max(p[0]);
+                            b[3] = b[3].max(p[1]);
+                        }
+                    }
+                }
+            }
+            b
         }
     }
 }
@@ -207,9 +256,14 @@ pub fn compile(nf: &NormalizedFile) -> Option<CompiledProgram> {
 
     let mut c = ir::Compiler::new(nf);
 
-    // 1. Assign dense TileIds and collect canonical polygons + curved edges + tile warps.
-    let mut tile_canonicals: Vec<(String, Vec<[f64; 2]>, Vec<crate::warp::CurveEdge>, Option<crate::ast::WarpCall>)> =
-        Vec::new();
+    // 1. Assign dense TileIds and collect canonical polygons + curved edges + circles + tile warps.
+    let mut tile_canonicals: Vec<(
+        String,
+        Vec<[f64; 2]>,
+        Vec<crate::warp::CurveEdge>,
+        Option<([f64; 2], f64)>,
+        Option<crate::ast::WarpCall>,
+    )> = Vec::new();
     for item in &nf.file.items {
         if let Item::Tile(t) = &item.node {
             let name = t.name.0.node.clone();
@@ -234,33 +288,94 @@ pub fn compile(nf: &NormalizedFile) -> Option<CompiledProgram> {
                     }
                 }
             }
+            let circle = t.circle.as_ref().map(|c| ([c.node.center.x, c.node.center.y], c.node.radius));
             c.tile_ids.insert(name.clone(), id);
-            tile_canonicals.push((name, pts, edges, t.warp.as_ref().map(|w| w.node.clone())));
+            tile_canonicals.push((name, pts, edges, circle, t.warp.as_ref().map(|w| w.node.clone())));
         }
     }
 
     let root_tile = *c.tile_ids.get(&pattern.root.0.node)?;
 
     // 2. Assign dense PartitionIds and build CompiledPartitions.
+    let is_chart_warp_name = |k: &str| {
+        matches!(
+            k,
+            "log_polar"
+                | "spiral"
+                | "log_polar_square"
+                | "conformal_square_spiral"
+                | "perimeter_spiral"
+                | "tile_spiral"
+                | "square_spiral"
+                | "polar"
+                | "bipolar"
+                | "concentric"
+                | "radial_perimeter"
+                | "circle_square"
+        )
+    };
+    let root_is_chart = pattern
+        .warp
+        .as_ref()
+        .map_or(false, |w| is_chart_warp_name(w.node.kind.node.as_str()));
+    let root_tile_name = pattern.root.0.node.as_str();
+    let unit_sq_pts = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
     let mut part_keys: Vec<(String, String)> = nf.partitions.keys().cloned().collect();
     part_keys.sort();
     let mut partitions = Vec::with_capacity(part_keys.len());
     for (idx, key) in part_keys.into_iter().enumerate() {
         c.part_ids.insert(key.clone(), idx as PartitionId);
         let npart = &nf.partitions[&key];
+        let tile_has_chart = (root_is_chart && key.0 == root_tile_name)
+            || c.tile_ids
+                .get(&key.0)
+                .and_then(|&tid| tile_canonicals[tid as usize].4.as_ref())
+                .map_or(false, |w| is_chart_warp_name(w.kind.node.as_str()));
+        let non_peel_count = npart.children.iter().filter(|ch| !ch.is_peel).count();
+        let is_chart_cell_binding = tile_has_chart
+            && non_peel_count == 1
+            && (npart.children.iter().any(|ch| ch.is_peel)
+                || npart
+                    .children
+                    .iter()
+                    .find(|ch| !ch.is_peel)
+                    .map_or(false, |ch| ch.tile_type != key.0));
+        let mut peel_shifts = Vec::new();
         let children = npart.children.iter().map(|ch| {
             let tile_id = c.tile_ids.get(&ch.tile_type).copied().unwrap_or(0);
+            if ch.is_peel {
+                peel_shifts.push([ch.similarity_transform[2], ch.similarity_transform[5]]);
+            }
+            let (polygon, similarity_transform, curve_warp) = if is_chart_cell_binding && !ch.is_peel {
+                // In chart space Ω = (u, v), the root peel band covers the clean unit strip [0, 1]^2
+                // regardless of whether the containing clip shape ∂T is a circle, triangle, or pentagon!
+                let child_pts = &tile_canonicals[tile_id as usize].1;
+                let xf = if child_pts.len() == 4 {
+                    geom::fit_affine_3(
+                        [child_pts[0], child_pts[1], child_pts[3]],
+                        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                    )
+                    .unwrap_or(geom::IDENTITY_TRANSFORM)
+                } else {
+                    geom::IDENTITY_TRANSFORM
+                };
+                (unit_sq_pts.clone(), xf, None)
+            } else {
+                (ch.polygon.clone(), ch.similarity_transform, ch.curve_warp.clone())
+            };
             CompiledChild {
                 tile_id,
-                polygon: ch.polygon.clone(),
-                similarity_transform: ch.similarity_transform,
-                curve_warp: ch.curve_warp.clone(),
+                polygon,
+                similarity_transform,
+                curve_warp,
                 index: ch.index,
                 name: ch.name.clone(),
+                is_peel: ch.is_peel,
             }
         }).collect();
         let part_label = format!("{}.{}", key.0, key.1);
-        partitions.push(CompiledPartition { name: part_label, children });
+        partitions.push(CompiledPartition { name: part_label, children, peel_shifts });
     }
 
     // 3. Flatten uniforms and state slots.
@@ -283,11 +398,13 @@ pub fn compile(nf: &NormalizedFile) -> Option<CompiledProgram> {
 
     // 6. Build CompiledTiles with ear-clipped triangulation and precomputed alignment matrices.
     let mut tiles = Vec::with_capacity(tile_canonicals.len());
-    for (idx, (name, canonical, edge_curves, tile_warp_ast)) in tile_canonicals.into_iter().enumerate() {
-        let centroid = geom::interior_point(&canonical);
-        let radius = canonical.iter()
-            .map(|&p| geom::dist(p, centroid))
-            .fold(0.0f64, f64::max);
+    for (idx, (name, canonical, edge_curves, circle, tile_warp_ast)) in tile_canonicals.into_iter().enumerate() {
+        let centroid = circle.map(|(c, _)| c).unwrap_or_else(|| geom::interior_point(&canonical));
+        let radius = circle.map(|(_, r)| r).unwrap_or_else(|| {
+            canonical.iter()
+                .map(|&p| geom::dist(p, centroid))
+                .fold(0.0f64, f64::max)
+        });
         let canonical_min_width = compute_min_width(&canonical);
         let canonical_area = geom::area(&canonical);
         let (tri_vertices, tri_indices) = triangulate_polygon(&canonical);
@@ -316,6 +433,11 @@ pub fn compile(nf: &NormalizedFile) -> Option<CompiledProgram> {
             }
         });
         let warp = tile_warp_ast.as_ref().map(|w| c.lower_warp_call(w));
+        let rule = tile_rules[idx].take();
+        let mut tile_peel_shifts = Vec::new();
+        if let Some(ref rb) = rule {
+            collect_rule_peel_shifts(rb, &partitions, &mut tile_peel_shifts);
+        }
         tiles.push(CompiledTile {
             id: idx as TileId,
             name,
@@ -331,9 +453,11 @@ pub fn compile(nf: &NormalizedFile) -> Option<CompiledProgram> {
             alignment_matrices,
             group_perms,
             edge_curves,
+            circle,
             curve_warp,
             warp,
-            rule: tile_rules[idx].take(),
+            peel_shifts: tile_peel_shifts,
+            rule,
         });
     }
 
@@ -371,7 +495,7 @@ pub fn evaluate_batches(
     let mut scratch = EvalScratch::new(prog.local_count);
     let root = EvalTask {
         tile_id: prog.root_tile,
-        warp: vm::build_root_warp(prog, uniforms),
+        warp: vm::build_root_warp_for_cfg(prog, uniforms, cfg),
         slots: prog.initial_slots.clone(),
         depth: 0,
     };
@@ -474,4 +598,26 @@ pub fn triangulate_polygon(poly: &[[f64; 2]]) -> (Vec<[f32; 2]>, Vec<u32>) {
     let verts: Vec<[f32; 2]> = poly.iter().map(|&[x, y]| [x as f32, y as f32]).collect();
     let indices = geom::triangulate_indices(poly);
     (verts, indices)
+}
+
+fn collect_rule_peel_shifts(
+    body: &ir::IrRuleBody,
+    partitions: &[CompiledPartition],
+    out: &mut Vec<[f64; 2]>,
+) {
+    match body {
+        ir::IrRuleBody::Substitute(sub) => {
+            if let Some(p) = partitions.get(sub.partition_id as usize) {
+                for &s in &p.peel_shifts {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        ir::IrRuleBody::If { then_b, else_b, .. } => {
+            collect_rule_peel_shifts(then_b, partitions, out);
+            collect_rule_peel_shifts(else_b, partitions, out);
+        }
+    }
 }

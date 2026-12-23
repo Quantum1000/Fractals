@@ -495,6 +495,7 @@ fn ominous_penrose_size_cutoff_incremental_completes_without_truncation() {
         }),
         max_instances: Some(1_500_000),
         px_per_world: ppw,
+        skip_root_warp: false,
     };
 
     let par = eval_parallel(&prog, &uniforms, &cfg);

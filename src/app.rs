@@ -12,7 +12,9 @@ use frac_lang::api::{
 use frac_lang::api::IncrementalEvaluator;
 
 use crate::platform::{self, IoEvent, IoInbox, BUNDLED_PATTERNS};
-use crate::renderer::{compute_view_xform, FracGpuResources, FracPaintCallback, DEFAULT_DILATE_PX};
+use crate::renderer::{
+    compute_view_xform, FracGpuResources, FracPaintCallback, PullbackSpec, DEFAULT_DILATE_PX,
+};
 use crate::studio::{
     preserve_uniform_values, DocSyncOutcome, StudioMainView, StudioState, StudioTab,
     EMPTY_PATTERN_SOURCE, STARTER_TEMPLATES,
@@ -47,6 +49,7 @@ struct BgEvalResult {
     program_id: u64,
     uniforms: Vec<SlotVal>,
     batches: Arc<RenderBatches>,
+    pullback: Option<PullbackSpec>,
     eval_ms: f64,
     viewport: Option<EvalViewport>,
     zoom: f64,
@@ -61,6 +64,8 @@ struct PendingWasmEval {
     uniforms: Vec<SlotVal>,
     inc: IncrementalEvaluator,
     cfg: FastEvalConfig,
+    world_viewport: Option<EvalViewport>,
+    pullback: Option<PullbackSpec>,
     zoom: f64,
     ppw: f64,
     start_ms: f64,
@@ -88,6 +93,7 @@ pub struct FractalApp {
     batches_program: Option<Arc<CompiledProgram>>,
     batches_program_id: u64,
     batches_uniforms: Vec<SlotVal>,
+    batches_pullback: Option<PullbackSpec>,
     batches_id: u64,
     needs_eval: bool,
     last_eval_ms: f64,
@@ -167,6 +173,7 @@ impl FractalApp {
             batches_program: None,
             batches_program_id: 0,
             batches_uniforms: Vec::new(),
+            batches_pullback: None,
             batches_id: 0,
             needs_eval: false,
             last_eval_ms: 0.0,
@@ -243,6 +250,7 @@ impl FractalApp {
                 self.batches_program = None;
                 self.batches_program_id = 0;
                 self.batches_uniforms.clear();
+                self.batches_pullback = None;
             } else {
                 self.uniform_values =
                     preserve_uniform_values(self.program.as_deref(), &self.uniform_values, &prog);
@@ -295,6 +303,7 @@ impl FractalApp {
             self.batches_program = None;
             self.batches_program_id = 0;
             self.batches_uniforms.clear();
+            self.batches_pullback = None;
         }
         self.apply_studio_outcome(outcome, true);
 
@@ -448,7 +457,59 @@ impl FractalApp {
                 Some(self.max_instances_cap)
             },
             px_per_world: ppw,
+            skip_root_warp: false,
         }
+    }
+
+    /// Build an interactive `FastEvalConfig` paired with an optional GPU Inverse-Pullback spec.
+    /// When `PullbackSpec` is active, tiles are evaluated in flat rectilinear `(u, v)` coordinates
+    /// covering the visible pullback bounds (zero outer-warp gaps!) while returning the world-space
+    /// viewport for camera cache invalidation.
+    fn build_eval_config_with_pullback(
+        &self,
+        prog: &CompiledProgram,
+        viewport_px: [f32; 2],
+    ) -> (FastEvalConfig, Option<PullbackSpec>, Option<EvalViewport>) {
+        let mut cfg = self.build_eval_config(prog, viewport_px, false);
+        let world_vp = self.visible_world_rect(prog, viewport_px, 1.6);
+        let ppw = self.pixels_per_world(prog, viewport_px);
+        let pullback = PullbackSpec::from_program(
+            prog,
+            &self.uniform_values,
+            [world_vp.min_x, world_vp.min_y, world_vp.max_x, world_vp.max_y],
+            ppw,
+        );
+        if let Some(ref spec) = pullback {
+            let u_span = ((spec.uv_bounds[2] - spec.uv_bounds[0]) as f64).max(0.1);
+            let v_span = ((spec.uv_bounds[3] - spec.uv_bounds[1]) as f64).max(0.1);
+            let b0_u_span = spec
+                .band_split_u
+                .map(|us| ((us - spec.uv_bounds[0]) as f64).max(0.1))
+                .unwrap_or(u_span);
+            let tex_ppw_u = if spec.band_split_u.is_some() { 2048.0 / b0_u_span } else { 4096.0 / u_span };
+            let tex_ppw_v = 4096.0 / v_span;
+            // Use max anisotropic texel density so curved edges tessellate to < 0.15 px along BOTH U and V!
+            let tex_ppw = tex_ppw_u.max(tex_ppw_v).clamp(512.0, 4096.0);
+            cfg.skip_root_warp = true;
+            cfg.viewport = Some(spec.eval_viewport());
+            cfg.px_per_world = tex_ppw;
+            // Real world-space screen cutoff: `vm.rs` multiplies flat-UV tile size by the exact
+            // `root_warp` Jacobian at each tile's `(u, v)` centroid so outer rings render at native
+            // screen detail and inner exponential rings stop identically to Option A!
+            if self.stop_mode == FracStopMode::SizeCutoff {
+                cfg.min_size = Some((self.min_size_px / ppw.max(1.0)).clamp(1e-5, 0.25));
+            }
+            // Curved Coons/warped tiles emit ~16–64 vertices each; cap interactively so opening
+            // deep curved patterns (like bipolar_petals) stays fast and never OOMs.
+            let has_inner_curves = prog.partitions.iter().any(|p| {
+                p.children.iter().any(|c| c.curve_warp.is_some())
+            });
+            if has_inner_curves {
+                let interactive_cap = cfg.max_instances.unwrap_or(self.max_instances_cap).min(120_000);
+                cfg.max_instances = Some(interactive_cap);
+            }
+        }
+        (cfg, pullback, Some(world_vp))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -495,7 +556,7 @@ impl FractalApp {
         self.eval_running = true;
         self.eval_is_coarse = !include_sharp;
 
-        let sharp_cfg = self.build_eval_config(&prog, self.last_viewport_px, false);
+        let (sharp_cfg, pullback, world_vp) = self.build_eval_config_with_pullback(&prog, self.last_viewport_px);
         let coarse_cfg = if include_coarse || !include_sharp {
             Some(self.make_coarse_config(&sharp_cfg))
         } else {
@@ -523,8 +584,9 @@ impl FractalApp {
                     program_id,
                     uniforms: uniforms.clone(),
                     batches: Arc::new(batches),
+                    pullback: pullback.clone(),
                     eval_ms,
-                    viewport: c_cfg.viewport,
+                    viewport: world_vp,
                     zoom,
                     ppw,
                     is_coarse: true,
@@ -545,8 +607,9 @@ impl FractalApp {
                     program_id,
                     uniforms,
                     batches: Arc::new(batches),
+                    pullback,
                     eval_ms,
-                    viewport: sharp_cfg.viewport,
+                    viewport: world_vp,
                     zoom,
                     ppw,
                     is_coarse: false,
@@ -571,6 +634,7 @@ impl FractalApp {
                 self.batches_program = Some(res.program);
                 self.batches_program_id = res.program_id;
                 self.batches_uniforms = res.uniforms;
+                self.batches_pullback = res.pullback;
                 self.batches_id = self.batches_id.wrapping_add(1).max(1);
                 self.last_eval_ms = res.eval_ms;
                 if res.is_coarse {
@@ -655,7 +719,7 @@ impl FractalApp {
             // for this program) so multi-frame WASM evals never restart themselves on frame 2.
             let (eff_vp, eff_ppw) = if let Some(ref pe) = self.pending_eval {
                 if pe.program_id == self.program_id {
-                    (pe.cfg.viewport, pe.ppw)
+                    (pe.world_viewport, pe.ppw)
                 } else {
                     (None, 0.0)
                 }
@@ -689,7 +753,8 @@ impl FractalApp {
 
             if self.needs_eval {
                 self.needs_eval = false;
-                let cfg = self.build_eval_config(&prog, self.last_viewport_px, false);
+                let (cfg, pullback, world_viewport) =
+                    self.build_eval_config_with_pullback(&prog, self.last_viewport_px);
                 let inc = IncrementalEvaluator::new(&prog);
                 self.pending_eval = Some(PendingWasmEval {
                     program: prog,
@@ -697,6 +762,8 @@ impl FractalApp {
                     uniforms: self.uniform_values.clone(),
                     inc,
                     cfg,
+                    world_viewport,
+                    pullback,
                     zoom: self.zoom,
                     ppw: cur_ppw,
                     start_ms: platform::now_ms(),
@@ -717,13 +784,14 @@ impl FractalApp {
                     }
                     if done {
                         self.last_eval_ms = platform::now_ms() - pe.start_ms;
-                        self.last_eval_viewport = pe.cfg.viewport;
+                        self.last_eval_viewport = pe.world_viewport;
                         self.last_eval_zoom = pe.zoom;
                         self.last_eval_ppw = pe.ppw;
                         self.batches = Some(Arc::new(pe.inc.batches));
                         self.batches_program = Some(pe.program);
                         self.batches_program_id = pe.program_id;
                         self.batches_uniforms = pe.uniforms;
+                        self.batches_pullback = pe.pullback;
                         self.batches_id = self.batches_id.wrapping_add(1).max(1);
                     } else {
                         self.pending_eval = Some(pe);
@@ -1789,6 +1857,7 @@ impl FractalApp {
                     view_xform,
                     px_info,
                     gpu_params,
+                    pullback: self.batches_pullback.clone(),
                 },
             );
             painter.add(cb);

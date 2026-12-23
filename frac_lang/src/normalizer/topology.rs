@@ -283,14 +283,15 @@ fn compute_one_partition(
             .then(ca[1].partial_cmp(&cb[1]).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    // Validate child_names indices.
+    // Validate child_names indices (includes finite faces + peel children).
+    let total_child_count = sorted_faces.len() + part.peels.len();
     for cn in &part.child_names {
         let idx = cn.node.index.node as usize;
-        if idx >= sorted_faces.len() {
+        if idx >= total_child_count {
             errors.push(NormalizeError::ChildNameOutOfRange {
                 partition: key.clone(),
                 declared_index: cn.node.index.node,
-                child_count: sorted_faces.len(),
+                child_count: total_child_count,
                 span: cn.node.index.span,
             });
         }
@@ -321,6 +322,19 @@ fn compute_one_partition(
                     if canonical.len() == polygon.len() {
                         if let Some((transform, anchor)) =
                             geom::fit_affine_to_polygon(canonical, &polygon)
+                        {
+                            matched = Some((tname.clone(), transform, anchor));
+                        }
+                    } else if part.cuts.is_empty()
+                        && canonical.len() == 4
+                        && (!part.peels.is_empty() || part.child_names.len() == 1)
+                    {
+                        // Chart-space binding on a non-quad containing tile (e.g. circle, triangle,
+                        // pentagon, or 5-sided circle-square with `concentric` / `log_polar`):
+                        // bind the 4-sided fundamental chart cell `[0, 1]^2`.
+                        let unit_sq = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                        if let Some((transform, anchor)) =
+                            geom::fit_affine_to_polygon(canonical, &unit_sq)
                         {
                             matched = Some((tname.clone(), transform, anchor));
                         }
@@ -370,9 +384,67 @@ fn compute_one_partition(
                     name: index_to_name.get(&(i as u32)).cloned(),
                     edge_curves,
                     curve_warp,
+                    is_peel: false,
                 });
             }
         }
+    }
+
+    // Append any self-similar infinite-space `peel (dx, dy) [as name] [: tile]` remainders.
+    let base_idx = children.len();
+    for (p_off, peel) in part.peels.iter().enumerate() {
+        let idx = (base_idx + p_off) as u32;
+        let dx = peel.node.shift.node.x;
+        let dy = peel.node.shift.node.y;
+        let target_tile_name = peel
+            .node
+            .tile
+            .as_ref()
+            .map(|t| t.0.node.clone())
+            .or_else(|| index_to_override.get(&idx).map(|s| s.node.clone()))
+            .unwrap_or_else(|| key.0.clone());
+
+        let Some((_, target_canonical)) = tile_canonicals.iter().find(|(n, _)| n == &target_tile_name) else {
+            let span = peel.node.tile.as_ref().map(|t| t.0.span).unwrap_or(peel.span);
+            errors.push(NormalizeError::UnknownTile {
+                name: target_tile_name,
+                span,
+            });
+            return None;
+        };
+
+        let shifted_poly: Vec<Point2> = parent_poly
+            .iter()
+            .map(|&[x, y]| [x + dx, y + dy])
+            .collect();
+
+        let shift_xf = [1.0, 0.0, dx, 0.0, 1.0, dy];
+        let similarity_transform = if target_tile_name == key.0 {
+            shift_xf
+        } else if let Some((fit_xf, _)) = geom::fit_affine_to_polygon(target_canonical, parent_poly) {
+            geom::compose_transforms(&shift_xf, &fit_xf)
+        } else {
+            shift_xf
+        };
+
+        let name = peel
+            .node
+            .name
+            .as_ref()
+            .map(|n| n.0.node.clone())
+            .or_else(|| index_to_name.get(&idx).cloned());
+
+        children.push(ChildInfo {
+            tile_type: target_tile_name,
+            polygon: shifted_poly,
+            similarity_transform,
+            anchor_vertex: 0,
+            index: idx,
+            name,
+            edge_curves: Vec::new(),
+            curve_warp: None,
+            is_peel: true,
+        });
     }
 
     Some(NormalizedPartition { children })
@@ -391,6 +463,8 @@ pub struct PreviewFace {
     pub name: Option<String>,
     /// Curved boundary edges for this face (empty when all edges are straight).
     pub edge_curves: Vec<CurveEdge>,
+    /// True when this child is a shifted infinite-space `peel` remainder.
+    pub is_peel: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -557,6 +631,55 @@ pub fn preview_partition(
             similarity_transform,
             name: index_to_name.get(&(i as u32)).cloned(),
             edge_curves: face_edge_curves,
+            is_peel: false,
+        });
+    }
+
+    // Append preview entries for any `peel (dx, dy)` infinite remainders so Blueprint & Rules show them!
+    let base_idx = preview_faces.len();
+    for (p_off, peel) in part.peels.iter().enumerate() {
+        let idx = (base_idx + p_off) as u32;
+        let dx = peel.node.shift.node.x;
+        let dy = peel.node.shift.node.y;
+        let target_name = peel
+            .node
+            .tile
+            .as_ref()
+            .map(|t| t.0.node.clone())
+            .or_else(|| index_to_override.get(&idx).cloned())
+            .unwrap_or_else(|| part.tile.0.node.clone());
+        let shifted_poly: Vec<Point2> = parent_poly
+            .iter()
+            .map(|&[x, y]| [x + dx, y + dy])
+            .collect();
+        let shift_xf = [1.0, 0.0, dx, 0.0, 1.0, dy];
+        let matched = tile_canonicals.iter().find(|(n, _)| n == &target_name);
+        let xf = if target_name == part.tile.0.node {
+            Some(shift_xf)
+        } else if let Some((_, tc)) = matched {
+            Some(
+                geom::fit_affine_to_polygon(tc, parent_poly)
+                    .map(|(f, _)| geom::compose_transforms(&shift_xf, &f))
+                    .unwrap_or(shift_xf),
+            )
+        } else {
+            None
+        };
+        let name = peel
+            .node
+            .name
+            .as_ref()
+            .map(|n| n.0.node.clone())
+            .or_else(|| index_to_name.get(&idx).cloned());
+        preview_faces.push(PreviewFace {
+            index: idx,
+            polygon: shifted_poly,
+            matched_tile: matched.map(|_| target_name),
+            anchor_vertex: Some(0),
+            similarity_transform: xf,
+            name,
+            edge_curves: Vec::new(),
+            is_peel: true,
         });
     }
 

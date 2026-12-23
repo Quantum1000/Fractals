@@ -227,12 +227,14 @@ pub struct CompiledChild {
     pub curve_warp: Option<crate::warp::WarpChain>,
     pub index: u32,
     pub name: Option<String>,
+    pub is_peel: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct CompiledPartition {
     pub name: String,
     pub children: Vec<CompiledChild>,
+    pub peel_shifts: Vec<[f64; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -259,10 +261,15 @@ pub struct CompiledTile {
     pub group_perms: Vec<Option<Vec<u8>>>,
     /// Optional curved boundary edges declared on this tile (`edge i arc/bezier`).
     pub edge_curves: Vec<crate::warp::CurveEdge>,
+    /// Optional exact circular tile boundary `(center, radius)` from `circle ...`.
+    pub circle: Option<([f64; 2], f64)>,
     /// Optional boundary-conforming warp derived from `edge_curves`.
     pub curve_warp: Option<crate::warp::WarpChain>,
     /// Optional intrinsic `warp <kind>(...)` declared on this tile.
     pub warp: Option<IrWarpCall>,
+    /// Peel shift vectors `[dx, dy]` reachable from this tile's rule partitions
+    /// (keeps infinite-space spirals/bipolar peels unculled when zooming into the limit point).
+    pub peel_shifts: Vec<[f64; 2]>,
     /// Rule for this tile, if any.
     pub rule: Option<IrRuleBody>,
 }

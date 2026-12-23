@@ -221,6 +221,7 @@ struct FrameUniforms {
 struct VsIn {
     @location(0) world_pos: vec2<f32>,
     @location(1) local_uv: vec2<f32>,
+    @location(6) outward_dir: vec2<f32>,
     @location(2) ch0: vec4<f32>,
 };
 
@@ -229,9 +230,24 @@ struct VsOut {
     @location(0) color: vec4<f32>,
 };
 
+fn dilate_warped_ndc(world_pos: vec2<f32>, outward_dir: vec2<f32>) -> vec2<f32> {
+    let ndc = world_pos * u.view_xform.xy + u.view_xform.zw;
+    let pad = u.px_info.z;
+    if (pad <= 0.0) {
+        return ndc;
+    }
+    let half_vp = max(u.px_info.xy * 0.5, vec2<f32>(1.0, 1.0));
+    let dir_px = outward_dir * u.view_xform.xy * half_vp;
+    let dlen = length(dir_px);
+    if (dlen <= 1e-6) {
+        return ndc;
+    }
+    return ndc + (dir_px / dlen) * (pad / half_vp);
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
-    let ndc = in.world_pos * u.view_xform.xy + u.view_xform.zw;
+    let ndc = dilate_warped_ndc(in.world_pos, in.outward_dir);
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
     out.color = in.ch0;
@@ -559,6 +575,7 @@ r#"struct FrameUniforms {{
 struct VsIn {{
     @location(0) world_pos: vec2<f32>,
     @location(1) local_uv: vec2<f32>,
+    @location(6) outward_dir: vec2<f32>,
 {warped_in_channels}}};
 
 struct VsOut {{
@@ -569,9 +586,24 @@ struct VsOut {{
 fn eval_shade(local_uv: vec2<f32>, ch0: vec4<f32>, ch1: vec4<f32>, ch2: vec4<f32>, ch3: vec4<f32>) -> vec4<f32> {{
 {body}}}
 
+fn dilate_warped_ndc(world_pos: vec2<f32>, outward_dir: vec2<f32>) -> vec2<f32> {{
+    let ndc = world_pos * u.view_xform.xy + u.view_xform.zw;
+    let pad = u.px_info.z;
+    if (pad <= 0.0) {{
+        return ndc;
+    }}
+    let half_vp = max(u.px_info.xy * 0.5, vec2<f32>(1.0, 1.0));
+    let dir_px = outward_dir * u.view_xform.xy * half_vp;
+    let dlen = length(dir_px);
+    if (dlen <= 1e-6) {{
+        return ndc;
+    }}
+    return ndc + (dir_px / dlen) * (pad / half_vp);
+}}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {{
-    let ndc = in.world_pos * u.view_xform.xy + u.view_xform.zw;
+    let ndc = dilate_warped_ndc(in.world_pos, in.outward_dir);
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
     out.local_uv = in.local_uv;
@@ -596,6 +628,7 @@ r#"struct FrameUniforms {{
 struct VsIn {{
     @location(0) world_pos: vec2<f32>,
     @location(1) local_uv: vec2<f32>,
+    @location(6) outward_dir: vec2<f32>,
 {warped_in_channels}}};
 
 struct VsOut {{
@@ -606,9 +639,24 @@ struct VsOut {{
 fn eval_shade(local_uv: vec2<f32>, ch0: vec4<f32>, ch1: vec4<f32>, ch2: vec4<f32>, ch3: vec4<f32>) -> vec4<f32> {{
 {body}}}
 
+fn dilate_warped_ndc(world_pos: vec2<f32>, outward_dir: vec2<f32>) -> vec2<f32> {{
+    let ndc = world_pos * u.view_xform.xy + u.view_xform.zw;
+    let pad = u.px_info.z;
+    if (pad <= 0.0) {{
+        return ndc;
+    }}
+    let half_vp = max(u.px_info.xy * 0.5, vec2<f32>(1.0, 1.0));
+    let dir_px = outward_dir * u.view_xform.xy * half_vp;
+    let dlen = length(dir_px);
+    if (dlen <= 1e-6) {{
+        return ndc;
+    }}
+    return ndc + (dir_px / dlen) * (pad / half_vp);
+}}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {{
-    let ndc = in.world_pos * u.view_xform.xy + u.view_xform.zw;
+    let ndc = dilate_warped_ndc(in.world_pos, in.outward_dir);
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
     out.color = eval_shade(in.local_uv, {call_in_str});

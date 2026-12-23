@@ -64,26 +64,35 @@ fn print_item(p: &mut Printer, item: &Item) {
 fn print_tile_decl(p: &mut Printer, t: &TileDecl) {
     p.line(&format!("tile {} {{", t.name.0.node));
     p.indent();
-    p.line(&format!("sides {}", t.sides.node));
+    if let Some(ref c) = t.circle {
+        p.line(&format!(
+            "circle ({}, {}) radius {}",
+            fmt_f64(c.node.center.x),
+            fmt_f64(c.node.center.y),
+            fmt_f64(c.node.radius),
+        ));
+    } else {
+        p.line(&format!("sides {}", t.sides.node));
 
-    let pts: Vec<String> = t
-        .canonical
-        .iter()
-        .enumerate()
-        .map(|(i, pt)| {
-            if let Some(Some(ref expr)) = t.canonical_exprs.get(i) {
-                fmt_geom_point(expr)
-            } else {
-                fmt_point(&pt.node)
+        let pts: Vec<String> = t
+            .canonical
+            .iter()
+            .enumerate()
+            .map(|(i, pt)| {
+                if let Some(Some(ref expr)) = t.canonical_exprs.get(i) {
+                    fmt_geom_point(expr)
+                } else {
+                    fmt_point(&pt.node)
+                }
+            })
+            .collect();
+        p.line(&format!("canonical {}", pts.join(" ")));
+
+        for ec in &t.edge_curves {
+            let suffix = fmt_edge_curve(&ec.node.curve);
+            if !suffix.is_empty() {
+                p.line(&format!("edge {}{suffix}", ec.node.edge_index.node));
             }
-        })
-        .collect();
-    p.line(&format!("canonical {}", pts.join(" ")));
-
-    for ec in &t.edge_curves {
-        let suffix = fmt_edge_curve(&ec.node.curve);
-        if !suffix.is_empty() {
-            p.line(&format!("edge {}{suffix}", ec.node.edge_index.node));
         }
     }
 
@@ -92,7 +101,9 @@ fn print_tile_decl(p: &mut Printer, t: &TileDecl) {
     }
 
     if let Some(sym) = &t.symmetry {
-        p.line(&format!("symmetry {}", fmt_symmetry(&sym.node)));
+        if t.circle.is_none() || sym.node != SymmetryGroup::Dihedral(4) {
+            p.line(&format!("symmetry {}", fmt_symmetry(&sym.node)));
+        }
     }
     p.dedent();
     p.line("}");
@@ -299,6 +310,12 @@ fn print_partition_decl(p: &mut Printer, d: &PartitionDecl) {
         let name_part = cn.node.name.as_ref().map(|n| format!(" = {}", n.0.node)).unwrap_or_default();
         let tile_part = cn.node.tile_override.as_ref().map(|t| format!(" : {}", t.0.node)).unwrap_or_default();
         p.line(&format!("child {}{}{}", cn.node.index.node, name_part, tile_part));
+    }
+
+    for peel in &d.peels {
+        let name_part = peel.node.name.as_ref().map(|n| format!(" as {}", n.0.node)).unwrap_or_default();
+        let tile_part = peel.node.tile.as_ref().map(|t| format!(" : {}", t.0.node)).unwrap_or_default();
+        p.line(&format!("peel {}{}{}", fmt_point(&peel.node.shift.node), name_part, tile_part));
     }
 
     p.dedent();
